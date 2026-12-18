@@ -4,12 +4,12 @@ if robCOMM.handle.NumBytesAvailable > 0
 end
 write(robCOMM.handle, uint8(sprintf('GETCRJPOS\n')));
 
-% Aguarda a chegada dos dados do controlador
+% Wait for controller response data
 t0 = tic;
 while robCOMM.handle.NumBytesAvailable == 0 && toc(t0) < 2
     pause(0.01);
 end
-pause(0.05); % Aguarda chegarem todas as linhas da resposta
+pause(0.05); % Wait for all response lines to arrive
 
 Joints = [];
 if robCOMM.handle.NumBytesAvailable > 0

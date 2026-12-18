@@ -7,17 +7,17 @@ if robCOMM.handle.NumBytesAvailable > 0
 end
 if robot == 1
     write(robCOMM.handle, uint8(sprintf('SETDIO\n2 1 1\n'))); % RO[1]=ON
-    esperaAck(robCOMM.handle);
+    waitForAck(robCOMM.handle);
     pause(0.25);
     write(robCOMM.handle, uint8(sprintf('SETDIO\n2 2 0\n'))); % RO[2]=OFF
-    esperaAck(robCOMM.handle);
+    waitForAck(robCOMM.handle);
 end
 if robot == 2
     write(robCOMM.handle, uint8(sprintf('SETDIO\n1 7 0\n')));
 end
 end
 
-function esperaAck(h)
+function waitForAck(h)
 t0 = tic;
 while h.NumBytesAvailable == 0 && toc(t0) < 0.3
     pause(0.01);

@@ -1,246 +1,250 @@
-function jogo_domino()
-% JOGO_DOMINO Jogo de dominó interativo entre utilizador e robô Fanuc.
-%   Integra a visão computacional (codigo_view.m / test_grab.m),
-%   a calibração da câmara e mesa (calib_camara.mat / homografia_mesa.mat)
-%   e o controlo do manipulador Fanuc através da pasta fanuctoolbox/.
+function domino_game()
+% DOMINO_GAME Interactive domino game between a human player and a Fanuc M-6iB robot.
+%   Integrates computer vision (60x30x30 mm dominoes, values 1..5), camera/table
+%   calibration (calibration/camera_calib.mat, calibration/table_homography.mat),
+%   and robot motion control via fanuctoolbox/.
 %
-%   Divisão horizontal (eixo X da imagem):
-%     - Metade Esquerda: Banco de peças disponíveis
-%     - Metade Direita:  Zona da montagem (tabuleiro)
+%   Horizontal image split (X axis):
+%     - Left half:  Available pieces (piece bank)
+%     - Right half: Assembly board (game chain, strictly horizontal along robot Y)
 
     clc;
     close all;
 
-    pastaRepo = fileparts(mfilename('fullpath'));
-    addpath(fullfile(pastaRepo, 'fanuctoolbox'));
+    repoDir = fileparts(mfilename('fullpath'));
+    addpath(fullfile(repoDir, 'fanuctoolbox'));
 
-    %% 1. Carregar calibrações existentes no repositório
-    [cameraParams, tform, dadosMesa] = carregarCalibracoes(pastaRepo);
-    cfg = criarConfiguracao(dadosMesa);
+    %% 1. Load calibration files
+    [cameraParams, tform, tableData] = loadCalibrations(repoDir);
+    cfg = createConfig(tableData);
 
-    %% 2. Ligar ao Fanuc e executar movimento inicial obrigatório
+    %% 2. Connect to Fanuc and run mandatory initial joint move
     robCOMM = [];
     cleanupObj = []; %#ok<NASGU>
-    recolha = struct('usarJuntas', false, ...
+    retract = struct('useJoints', false, ...
                      'joints', zeros(1, 6), ...
-                     'j6Neutro', cfg.rBase, ...
-                     'cart', [cfg.posRecolhaCart, cfg.wVertical, cfg.pVertical, cfg.rBase]);
+                     'j6Neutral', cfg.rBase, ...
+                     'cart', [cfg.retractCartXYZ, cfg.wVertical, cfg.pVertical, cfg.rBase]);
 
-    if ~cfg.modoSimulacao
-        fprintf('A ligar ao controlador Fanuc (%s:%d)...\n', cfg.robotIP, cfg.robotPort);
+    if ~cfg.simulationMode
+        fprintf('Connecting to Fanuc controller (%s:%d)...\n', cfg.robotIP, cfg.robotPort);
         robCOMM = Comm_Open(cfg.robotPort, cfg.robotIP);
-        cleanupObj = onCleanup(@() fecharComSeguranca(robCOMM));
+        cleanupObj = onCleanup(@() safeCloseComm(robCOMM));
 
         jInit = Get_Joints(robCOMM);
         posInit = Get_Cart_Abs(robCOMM);
         if isempty(jInit) || numel(jInit) ~= 6 || isempty(posInit) || size(posInit, 1) < 2
-            error('jogo_domino:FalhaLeituraRobo', ...
-                  'Não foi possível ler as juntas ou posição cartesiana do Fanuc.');
+            error('domino_game:RobotReadFailed', ...
+                  'Failed to read initial joints or Cartesian pose from the Fanuc controller.');
         end
 
-        % J6 neutro sem voltas acumuladas (dentro de [-180°, +180°]) para proteger os tubos pneumáticos
-        j6Neutro = envolverAngulo180(jInit(6));
-        jArranque = jInit;
-        jArranque(6) = j6Neutro;
+        % Neutral untwisted J6 within [-180, +180] deg to protect pneumatic air hoses
+        j6Neutral = wrapAngle180(jInit(6));
+        jStart = jInit;
+        jStart(6) = j6Neutral;
 
-        % Obrigatório no RobCOMM: executar primeiro um movimento em Juntas (já desenrola J6 se necessário)
-        moverJuntasSeguro(robCOMM, jArranque, cfg);
+        % Mandatory in RobCOMM: execute a Joint move first before Cartesian moves
+        moveJointsSafe(robCOMM, jStart, cfg);
 
-        % Garantir que a garra sobe primeiro na vertical e estaciona fora da câmara com J6 neutro
-        recolha = configurarPosicaoRecolha(robCOMM, jArranque, posInit, tform, cameraParams, cfg);
-        recolherForaCamara(robCOMM, recolha, cfg);
+        % Lift vertically if needed and park outside the camera FOV with neutral J6
+        retract = configureRetractPose(robCOMM, jStart, posInit, tform, cameraParams, cfg);
+        retractOutOfView(robCOMM, retract, cfg);
     else
-        fprintf('[MODO SIMULAÇÃO] Execução sem ligação física ao Fanuc.\n');
+        fprintf('[SIMULATION MODE] Running without physical Fanuc connection.\n');
     end
 
-    %% 3. Ciclo principal de turnos
+    %% 3. Main turn loop
     fprintf('\n======================================================\n');
-    fprintf('               JOGO DE DOMINÓ - FANUC                 \n');
-    fprintf('  Lado Esquerdo: Peças disponíveis                    \n');
-    fprintf('  Lado Direito:  Zona da montagem                     \n');
+    fprintf('                FANUC DOMINO GAME                     \n');
+    fprintf('  Left Half:  Available pieces (bank)                 \n');
+    fprintf('  Right Half: Assembly board                          \n');
     fprintf('======================================================\n\n');
 
     hFig = [];
 
     while true
         commandwindow;
-        cmd = input('Faz a tua jogada e pressiona [ENTER] para a vez do robô (ou "q" para terminar): ', 's');
+        cmd = input('Make your move and press [ENTER] for the robot turn (or "q" to quit): ', 's');
         if strcmpi(strtrim(cmd), 'q')
-            fprintf('Jogo terminado pelo utilizador.\n');
+            fprintf('Game ended by user.\n');
             break;
         end
 
-        % 3.1 Captura de imagem calibrada e divisão horizontal (X)
-        img = capturarImagemCalibrada(cameraParams, cfg);
-        [altImg, largImg, ~] = size(img);
-        meioX = floor(largImg / 2);
+        % 3.1 Capture undistorted frame and split horizontally in X
+        img = captureCalibratedImage(cameraParams, cfg);
+        [imgH, imgW, ~] = size(img);
+        midX = floor(imgW / 2);
 
-        imgEsquerda = img(:, 1:meioX, :);
-        imgDireita  = img(:, meioX+1:end, :);
+        imgLeft  = img(:, 1:midX, :);
+        imgRight = img(:, midX+1:end, :);
 
-        % 3.2 Visão computacional nas duas metades
-        [pecasDisponiveis, dominosEsquerda] = detetarPecasEsquerda(imgEsquerda, 0, tform, cfg);
-        [extremidades, pontasInfo, dominosDireita] = detetarExtremidadesDireita(imgDireita, meioX, tform, cfg);
+        % 3.2 Computer vision on both halves
+        [availablePieces, leftDominoes] = detectLeftPieces(imgLeft, 0, tform, cfg);
+        [openEnds, endsInfo, rightDominoes] = detectRightOpenEnds(imgRight, midX, tform, cfg);
 
-        fprintf('\n--- Estado Detetado ---\n');
-        if isempty(pecasDisponiveis)
-            fprintf('Lado Esquerdo: nenhuma peça válida detetada.\n');
+        fprintf('\n--- Detected Board State ---\n');
+        if isempty(availablePieces)
+            fprintf('Left Half: no valid pieces detected.\n');
         else
-            fprintf('Lado Esquerdo (%d peça(s) disponíveis):\n', height(pecasDisponiveis));
-            disp(pecasDisponiveis);
+            fprintf('Left Half (%d available piece(s)):\n', height(availablePieces));
+            disp(availablePieces);
         end
 
-        if isempty(extremidades)
-            fprintf('Lado Direito: montagem vazia [].\n');
+        if isempty(openEnds)
+            fprintf('Right Half: empty board [].\n');
         else
-            fprintf('Lado Direito (%d peça(s)): extremidades livres = [%d, %d].\n', ...
-                    numel(dominosDireita), extremidades(1), extremidades(2));
+            fprintf('Right Half (%d piece(s)): open ends = [%d, %d].\n', ...
+                    numel(rightDominoes), openEnds(1), openEnds(2));
         end
 
-        if isempty(pecasDisponiveis)
-            hFig = atualizarVisualizacao(hFig, img, meioX, dominosEsquerda, dominosDireita, ...
-                                         extremidades, [], cfg);
-            fprintf('[AVISO] Sem peças disponíveis do lado esquerdo. Faz uma ação ou prime "q" para sair.\n\n');
+        if isempty(availablePieces)
+            hFig = updateVisualization(hFig, img, midX, leftDominoes, rightDominoes, ...
+                                       openEnds, [], cfg);
+            fprintf('[WARNING] No available pieces detected on the left half. Press [ENTER] to retry or "q" to quit.\n\n');
             continue;
         end
 
-        % 3.3 Decisão e planeamento de encaixe do robô
-        [jogada, temPecaCompativel, existePecaNoValor] = escolherEPlanearJogada( ...
-            pecasDisponiveis, extremidades, pontasInfo, dominosDireita, ...
-            [altImg, largImg], meioX, tform, robCOMM, cfg);
+        % 3.3 Robot decision and placement planning
+        [movePlan, hasValidMove, hasMatchingValue] = selectAndPlanMove( ...
+            availablePieces, openEnds, endsInfo, rightDominoes, ...
+            [imgH, imgW], midX, tform, robCOMM, cfg);
 
-        hFig = atualizarVisualizacao(hFig, img, meioX, dominosEsquerda, dominosDireita, ...
-                                     extremidades, jogada, cfg);
+        hFig = updateVisualization(hFig, img, midX, leftDominoes, rightDominoes, ...
+                                   openEnds, movePlan, cfg);
 
-        if ~temPecaCompativel
-            if ~existePecaNoValor
-                fprintf('[ROBÔ] Nenhuma peça compatível com [%d, %d]. Passo a vez! Pressiona [ENTER] para continuar.\n\n', ...
-                        extremidades(1), extremidades(2));
+        if ~hasValidMove
+            if ~hasMatchingValue
+                fprintf('[ROBOT] No compatible piece for [%d, %d]. Passing turn! Press [ENTER] to continue.\n\n', ...
+                        openEnds(1), openEnds(2));
             else
-                fprintf('[ROBÔ] Existem peças com o número certo, mas sem espaço/alcance válido na montagem. Passo a vez!\n\n');
+                fprintf('[ROBOT] Matching piece(s) exist, but no valid space/reach on the board. Passing turn!\n\n');
             end
             continue;
         end
 
-        fprintf('[ROBÔ] Peça escolhida: [%d | %d] (ID %d)\n', ...
-                jogada.peca.ValorA, jogada.peca.ValorB, jogada.peca.ID);
-        fprintf('       Pick  (Esq): Px=(%.1f, %.1f) -> Mesa=(%.1f, %.1f) mm | Ang=%.1f° | R=%.1f°\n', ...
-                jogada.peca.X_px, jogada.peca.Y_px, jogada.X_pick, jogada.Y_pick, jogada.peca.Angulo, jogada.R_pick);
-        if isempty(extremidades)
-            fprintf('       Place (Dir): Primeira peça [%d|%d] no ponto inicial -> Mesa=(%.3f, %.3f) mm | Ang=%.1f° | R=%.1f°\n', ...
-                    jogada.peca.ValorA, jogada.peca.ValorB, jogada.X_place, jogada.Y_place, jogada.anguloPlace, jogada.R_place);
+        fprintf('[ROBOT] Selected piece: [%d | %d] (ID %d)\n', ...
+                movePlan.piece.ValueA, movePlan.piece.ValueB, movePlan.piece.ID);
+        fprintf('        Pick  (Left):  Px=(%.1f, %.1f) -> Table=(%.1f, %.1f) mm | Ang=%.1f deg | R=%.1f deg\n', ...
+                movePlan.piece.X_px, movePlan.piece.Y_px, movePlan.X_pick, movePlan.Y_pick, ...
+                movePlan.piece.Angle, movePlan.R_pick);
+        if isempty(openEnds)
+            fprintf('        Place (Right): Initial piece [%d|%d] at start pose -> Table=(%.3f, %.3f) mm | Ang=%.1f deg | R=%.1f deg\n', ...
+                    movePlan.piece.ValueA, movePlan.piece.ValueB, ...
+                    movePlan.X_place, movePlan.Y_place, movePlan.anglePlace, movePlan.R_place);
         else
-            fprintf('       Place (Dir): Encaixe na ponta %d -> Mesa=(%.1f, %.1f) mm | Ang=%.1f° | R=%.1f°\n', ...
-                    jogada.pontaAlvo, jogada.X_place, jogada.Y_place, jogada.anguloPlace, jogada.R_place);
+            fprintf('        Place (Right): Docking at open end %d -> Table=(%.1f, %.1f) mm | Ang=%.1f deg | R=%.1f deg\n', ...
+                    movePlan.targetEnd, movePlan.X_place, movePlan.Y_place, movePlan.anglePlace, movePlan.R_place);
         end
 
-        % 3.4 Execução física Pick & Place com fanuctoolbox
-        if ~cfg.modoSimulacao
-            executarPickAndPlaceFanuc(robCOMM, jogada, recolha, cfg);
+        % 3.4 Execute Pick & Place with fanuctoolbox
+        if ~cfg.simulationMode
+            executePickAndPlaceFanuc(robCOMM, movePlan, retract, cfg);
         else
-            fprintf('[MODO SIMULAÇÃO] Pick & Place simulado com sucesso.\n');
+            fprintf('[SIMULATION MODE] Pick & Place simulated successfully.\n');
         end
         fprintf('------------------------------------------------------\n\n');
     end
 end
 
-%% ==================== CONFIGURAÇÃO E CALIBRAÇÃO ====================
+%% ==================== CONFIGURATION & CALIBRATION ====================
 
-function [cameraParams, tform, dadosMesa] = carregarCalibracoes(pastaRepo)
-% Carrega calib_camara.mat e homografia_mesa.mat preservando os nomes exatos do repositório.
-    caminhoCam = fullfile(pastaRepo, 'calib_camara.mat');
-    caminhoMesa = fullfile(pastaRepo, 'homografia_mesa.mat');
+function [cameraParams, tform, tableData] = loadCalibrations(repoDir)
+% Loads calibration/camera_calib.mat and calibration/table_homography.mat.
+    camPath   = fullfile(repoDir, 'calibration', 'camera_calib.mat');
+    tablePath = fullfile(repoDir, 'calibration', 'table_homography.mat');
 
-    if ~isfile(caminhoCam)
-        error('jogo_domino:FicheiroEmFalta', 'Ficheiro não encontrado: %s', caminhoCam);
+    if ~isfile(camPath)
+        error('domino_game:MissingFile', 'File not found: %s', camPath);
     end
-    if ~isfile(caminhoMesa)
-        error('jogo_domino:FicheiroEmFalta', 'Ficheiro não encontrado: %s', caminhoMesa);
+    if ~isfile(tablePath)
+        error('domino_game:MissingFile', 'File not found: %s', tablePath);
     end
 
-    dadosCam = load(caminhoCam);
-    dadosMesa = load(caminhoMesa);
+    camData   = load(camPath);
+    tableData = load(tablePath);
 
-    if isfield(dadosCam, 'cameraParams')
-        cameraParams = dadosCam.cameraParams;
-    elseif isfield(dadosMesa, 'cameraParams')
-        cameraParams = dadosMesa.cameraParams;
+    if isfield(camData, 'cameraParams')
+        cameraParams = camData.cameraParams;
+    elseif isfield(tableData, 'cameraParams')
+        cameraParams = tableData.cameraParams;
     else
-        error('jogo_domino:VariavelEmFalta', 'Variável cameraParams não encontrada em calib_camara.mat.');
+        error('domino_game:MissingVariable', 'Variable cameraParams not found in camera_calib.mat.');
     end
 
-    if ~isfield(dadosMesa, 'tform')
-        error('jogo_domino:VariavelEmFalta', 'Variável tform não encontrada em homografia_mesa.mat.');
+    if ~isfield(tableData, 'tform')
+        error('domino_game:MissingVariable', 'Variable tform not found in table_homography.mat.');
     end
-    tform = dadosMesa.tform;
+    tform = tableData.tform;
 end
 
-function cfg = criarConfiguracao(dadosMesa)
-% Constrói a struct de configuração com os parâmetros calibrados da mesa e da visão.
+function cfg = createConfig(tableData)
+% Builds the configuration struct from calibrated table heights and vision settings.
     cfg = struct();
 
-    % Controlo e ligação ao robô Fanuc
-    cfg.modoSimulacao = false;          % Mudar para true para testar apenas visão/decisão sem robô
-    cfg.robotIP       = '192.168.0.230';
-    cfg.robotPort     = 4900;
-    cfg.camIndex      = 2;              % Igual a codigo_view.m / test_grab.m (webcam(2))
+    % Fanuc controller connection
+    cfg.simulationMode = false;         % Set true to test vision & planning without moving the robot
+    cfg.robotIP        = '192.168.0.230';
+    cfg.robotPort      = 4900;
 
-    % Alturas e orientação da garra (valores de homografia_mesa.mat)
-    cfg.zTopoDomino   = obterCampoOuDefault(dadosMesa, 'Z_topo_domino', 109.444);
-    zSegCalib         = obterCampoOuDefault(dadosMesa, 'Z_seguranca',   169.444);
-    cfg.zSeguro       = max(zSegCalib, cfg.zTopoDomino + 90.0); % Folga vertical ampla (~200 mm) nos voos horizontais
-    cfg.zPegar        = obterCampoOuDefault(dadosMesa, 'Z_agarre',       94.444);
-    cfg.offsetZPousarMM = 1.5;          % Pequena folga para pousar sem esmagar na mesa
-    cfg.zPousar       = cfg.zPegar + cfg.offsetZPousarMM;
-    cfg.wVertical     = obterCampoOuDefault(dadosMesa, 'W_vertical',    179.222);
-    cfg.pVertical     = obterCampoOuDefault(dadosMesa, 'P_vertical',     -0.396);
-    cfg.rBase         = obterCampoOuDefault(dadosMesa, 'R_base',        -88.973);
+    % Gripper heights & orientation (supports both English and legacy .mat field names)
+    cfg.zDominoTop    = getFieldOrDefault(tableData, {'Z_domino_top', 'Z_topo_domino'}, 109.444);
+    zSafeCalib        = getFieldOrDefault(tableData, {'Z_safe', 'Z_seguranca'},         169.444);
+    cfg.zSafe         = max(zSafeCalib, cfg.zDominoTop + 90.0); % High horizontal travel (~200 mm)
+    cfg.zPick         = getFieldOrDefault(tableData, {'Z_pick', 'Z_agarre'},             94.444);
+    cfg.placeZOffsetMM = 1.5;           % Slight release clearance above table
+    cfg.zPlace        = cfg.zPick + cfg.placeZOffsetMM;
+    cfg.wVertical     = getFieldOrDefault(tableData, {'W_vertical'},                    179.222);
+    cfg.pVertical     = getFieldOrDefault(tableData, {'P_vertical'},                     -0.396);
+    cfg.rBase         = getFieldOrDefault(tableData, {'R_base'},                        -88.973);
 
-    % Ajuste opcional caso os dedos da garra fechem a 90° face ao eixo longo da peça
-    cfg.offsetAnguloGarraDeg = 0.0;
+    % Optional 90-deg offset if physical jaws close along domino length (60 mm) instead of width (30 mm)
+    cfg.gripperAngleOffsetDeg = 0.0;
 
-    % Velocidades, tolerâncias e temporizações (fanuctoolbox)
-    cfg.velJuntas           = 200;
-    cfg.velViagem           = 250;
-    cfg.velAproximacao      = 70;       % Subida/descida estritamente vertical controlada
-    cfg.tempoGarra          = 0.6;
-    cfg.timeoutMovimentoSeg = 120.0;    % Suporta overrides baixos (ex. 10-15% no Teach Pendant) sem timeout a meio
-    cfg.tolChegadaMM        = 4.0;      % Tolerância real (mm) confirmada por Get_Cart_Abs antes de abrir/fechar garra
-    cfg.posRecolhaCart      = [400.0, 0.0, max(cfg.zSeguro + 35.0, 245.0)];
+    % Speeds, tolerances & timeouts (fanuctoolbox)
+    cfg.jointSpeed      = 200;
+    cfg.travelSpeed     = 250;
+    cfg.approachSpeed   = 70;           % Controlled purely vertical descent/ascent
+    cfg.gripperPauseSec = 0.6;
+    cfg.moveTimeoutSec  = 120.0;        % Supports low Teach Pendant overrides (e.g. 10-15%)
+    cfg.arrivalTolMM    = 4.0;          % Position confirmation tolerance via Get_Cart_Abs
+    cfg.retractCartXYZ  = [400.0, 0.0, max(cfg.zSafe + 35.0, 245.0)];
 
-    % Peça e posição iniciais da montagem (alinhamento horizontal na imagem = eixo Y do robô)
-    cfg.pecaInicial          = [5, 5];
-    cfg.posInicialMontagemMM = [776.395, 226.375]; % [X, Y] em mm (Z usa cfg.zPousar calibrado)
-    cfg.anguloMontagemDeg    = 90.0;               % 90° = segundo o eixo Y (horizontal na imagem)
+    % Initial piece & start pose (horizontal in image = aligned with robot Y axis)
+    cfg.initialPiece        = [5, 5];
+    cfg.initialBoardPosMM   = [776.395, 226.375]; % [X, Y] in mm (Z uses calibrated cfg.zPlace)
+    cfg.boardAxisAngleDeg   = 90.0;               % 90 deg = along robot Y axis
 
-    % Parâmetros geométricos dos dominós e visão (codigo_view.m)
-    cfg.compDominoMM     = 60.0;
-    cfg.largDominoMM     = 30.0;
-    cfg.tolDominoMM      = 12.0;
-    cfg.minDiamPintaMM   = 4.0;
-    cfg.maxDiamPintaMM   = 11.0;
-    cfg.minCircPinta     = 0.55;
-    cfg.minValorPeca     = 1;
-    cfg.maxValorPeca     = 5;
-    cfg.areaMinBlobPx    = 400;
-    cfg.folgaEncaixeMM   = 4.0;         % Folga física/visual entre peças na montagem
-    cfg.limiarLigacaoMM  = 52.0;        % Distância máxima entre meias-peças encostadas
-    cfg.margemBordaPx    = 15;          % Margem de segurança dentro da metade direita
-    cfg.mostrarDebugVisao = false;
+    % Domino geometry & vision thresholds
+    cfg.dominoLengthMM  = 60.0;
+    cfg.dominoWidthMM   = 30.0;
+    cfg.dominoTolMM     = 12.0;
+    cfg.minPipDiamMM    = 4.0;
+    cfg.maxPipDiamMM    = 11.0;
+    cfg.minPipCirc      = 0.55;
+    cfg.minPipValue     = 1;
+    cfg.maxPipValue     = 5;
+    cfg.minBlobAreaPx   = 400;
+    cfg.dockingGapMM    = 4.0;          % Physical/visual gap between docked pieces
+    cfg.linkThresholdMM = 52.0;         % Max distance between connected half-domino centers
+    cfg.borderMarginPx  = 15;           % Pixel safety margin inside right half
+    cfg.showVisionDebug = false;
 end
 
-function val = obterCampoOuDefault(s, nomeCampo, defaultVal)
-    if isfield(s, nomeCampo) && ~isempty(s.(nomeCampo))
-        val = double(s.(nomeCampo));
-    else
-        val = defaultVal;
+function val = getFieldOrDefault(s, fieldNames, defaultVal)
+    for k = 1:numel(fieldNames)
+        name = fieldNames{k};
+        if isfield(s, name) && ~isempty(s.(name))
+            val = double(s.(name));
+            return;
+        end
     end
+    val = defaultVal;
 end
 
-%% ==================== AQUISIÇÃO E VISÃO COMPUTACIONAL ====================
+%% ==================== IMAGE ACQUISITION & COMPUTER VISION ====================
 
-function img = capturarImagemCalibrada(cameraParams, cfg)
-% Captura um frame da câmara e corrige a distorção da lente com calib_camara.mat.
+function img = captureCalibratedImage(cameraParams, ~)
+% Captures a frame from the external USB camera and removes lens distortion.
     if ispc
         vid = videoinput('winvideo', 1, 'YUY2_640x480');
         set(vid, 'ReturnedColorspace', 'rgb');
@@ -249,10 +253,10 @@ function img = capturarImagemCalibrada(cameraParams, cfg)
     else
         cams = webcamlist;
         idxUSB = find(~contains(cams, 'FaceTime', 'IgnoreCase', true), 1);
-        nomeCam = cams{idxUSB};
-        cam = webcam(nomeCam);
+        camName = cams{idxUSB};
+        cam = webcam(camName);
         pause(0.5);
-        % Descartar primeiros frames para estabilizar exposição automática se ativa
+        % Discard initial warmup frames for exposure stability
         for k = 1:3
             imgRaw = snapshot(cam); %#ok<NASGU>
         end
@@ -263,664 +267,650 @@ function img = capturarImagemCalibrada(cameraParams, cfg)
     img = undistortImage(imgRaw, cameraParams);
 end
 
-function [tabelaPecas, dominos] = detetarPecasEsquerda(imgEsquerda, offsetX, tform, cfg)
-% Deteta todas as peças disponíveis no lado esquerdo e devolve a tabela requerida:
-%   ID, ValorA, ValorB, X_px, Y_px, Angulo
-    dominos = detetarDominosZona(imgEsquerda, offsetX, tform, cfg);
+function [piecesTable, dominoes] = detectLeftPieces(imgLeft, offsetX, tform, cfg)
+% Detects all available dominoes on the left half and returns a table with:
+%   ID, ValueA, ValueB, X_px, Y_px, Angle
+    dominoes = detectDominoesInRegion(imgLeft, offsetX, tform, cfg);
 
-    if isempty(dominos)
-        tabelaPecas = table([], [], [], [], [], [], ...
-            'VariableNames', {'ID', 'ValorA', 'ValorB', 'X_px', 'Y_px', 'Angulo'});
+    if isempty(dominoes)
+        piecesTable = table([], [], [], [], [], [], ...
+            'VariableNames', {'ID', 'ValueA', 'ValueB', 'X_px', 'Y_px', 'Angle'});
         return;
     end
 
-    centrosPx = vertcat(dominos.centro_px);
-    tabelaPecas = table( ...
-        [dominos.id]', ...
-        [dominos.num1]', ...
-        [dominos.num2]', ...
-        centrosPx(:, 1), ...
-        centrosPx(:, 2), ...
-        [dominos.angulo_mm]', ...
-        'VariableNames', {'ID', 'ValorA', 'ValorB', 'X_px', 'Y_px', 'Angulo'});
+    centersPx = vertcat(dominoes.center_px);
+    piecesTable = table( ...
+        [dominoes.id]', ...
+        [dominoes.num1]', ...
+        [dominoes.num2]', ...
+        centersPx(:, 1), ...
+        centersPx(:, 2), ...
+        [dominoes.angle_mm]', ...
+        'VariableNames', {'ID', 'ValueA', 'ValueB', 'X_px', 'Y_px', 'Angle'});
 end
 
-function dominos = detetarDominosZona(imgZona, offsetX, tform, cfg)
-% Aplica a pipeline do codigo_view.m numa zona (esquerda ou direita),
-% somando offsetX às coordenadas locais em píxeis antes da homografia.
-    dominos = struct('id', {}, 'num1', {}, 'num2', {}, ...
-                     'centro_mm', {}, 'centro1_mm', {}, 'centro2_mm', {}, ...
-                     'angulo_mm', {}, 'centro_px', {}, 'centro1_px', {}, 'centro2_px', {});
+function dominoes = detectDominoesInRegion(imgRegion, offsetX, tform, cfg)
+% Detects 60x30 mm dominoes on a matte black background, applying offsetX
+% before converting pixel coordinates to robot world millimeters via tform.
+    dominoes = struct('id', {}, 'num1', {}, 'num2', {}, ...
+                      'center_mm', {}, 'center1_mm', {}, 'center2_mm', {}, ...
+                      'angle_mm', {}, 'center_px', {}, 'center1_px', {}, 'center2_px', {});
 
-    if isempty(imgZona)
+    if isempty(imgRegion)
         return;
     end
 
-    gray = rgb2gray(imgZona);
+    gray = rgb2gray(imgRegion);
 
-    % Limiar global (Otsu) separa o topo branco dos dominós do fundo preto
-    bwBranco = imbinarize(gray);
-    bwBranco = imopen(bwBranco, strel('disk', 1));
+    % Global Otsu threshold separates white domino tops from the black matte table
+    bwWhite = imbinarize(gray);
+    bwWhite = imopen(bwWhite, strel('disk', 1));
 
-    % Silhueta sólida de cada dominó
-    bwSolido = imfill(bwBranco, 'holes');
-    bwSolido = bwareaopen(bwSolido, cfg.areaMinBlobPx);
+    % Fill black pip holes to obtain solid domino silhouettes
+    bwSolid = imfill(bwWhite, 'holes');
+    bwSolid = bwareaopen(bwSolid, cfg.minBlobAreaPx);
 
-    % Separar peças eventualmente encostadas antes do regionprops
-    bwSolido = separarBlobsEncostados(bwSolido, offsetX, tform, cfg);
+    % Split touching domino blobs if any exist
+    bwSolid = splitTouchingBlobs(bwSolid, offsetX, tform, cfg);
 
-    [L, numCandidatos] = bwlabel(bwSolido);
-    statsDom = regionprops(L, 'Centroid', 'Orientation', 'MajorAxisLength', 'MinorAxisLength');
+    [L, numCandidates] = bwlabel(bwSolid);
+    domStats = regionprops(L, 'Centroid', 'Orientation', 'MajorAxisLength', 'MinorAxisLength');
 
-    fatorRetangulo = sqrt(3) / 2;
-    kValid = 0;
+    rectFactor = sqrt(3) / 2;
+    validCount = 0;
 
-    for k = 1:numCandidatos
-        cLocal = statsDom(k).Centroid;
+    for k = 1:numCandidates
+        cLocal = domStats(k).Centroid;
         cFull  = cLocal + [offsetX, 0];
-        ori    = statsDom(k).Orientation;
-        a      = (statsDom(k).MajorAxisLength / 2) * fatorRetangulo;
-        b      = (statsDom(k).MinorAxisLength / 2) * fatorRetangulo;
+        ori    = domStats(k).Orientation;
+        a      = (domStats(k).MajorAxisLength / 2) * rectFactor;
+        b      = (domStats(k).MinorAxisLength / 2) * rectFactor;
 
-        eixoLongo = [cosd(ori), -sind(ori)];
-        eixoCurto = [sind(ori),  cosd(ori)];
+        longAxis  = [cosd(ori), -sind(ori)];
+        shortAxis = [sind(ori),  cosd(ori)];
 
-        % Comprimento e largura reais (mm) usando a homografia global
-        [pL1_x, pL1_y] = pixelParaMesa(cFull(1) - a * eixoLongo(1), cFull(2) - a * eixoLongo(2), tform);
-        [pL2_x, pL2_y] = pixelParaMesa(cFull(1) + a * eixoLongo(1), cFull(2) + a * eixoLongo(2), tform);
-        compMM = hypot(pL2_x - pL1_x, pL2_y - pL1_y);
+        % Real-world length & width (mm) via global homography
+        [pL1_x, pL1_y] = pixelToTable(cFull(1) - a * longAxis(1),  cFull(2) - a * longAxis(2),  tform);
+        [pL2_x, pL2_y] = pixelToTable(cFull(1) + a * longAxis(1),  cFull(2) + a * longAxis(2),  tform);
+        lengthMM = hypot(pL2_x - pL1_x, pL2_y - pL1_y);
 
-        [pC1_x, pC1_y] = pixelParaMesa(cFull(1) - b * eixoCurto(1), cFull(2) - b * eixoCurto(2), tform);
-        [pC2_x, pC2_y] = pixelParaMesa(cFull(1) + b * eixoCurto(1), cFull(2) + b * eixoCurto(2), tform);
-        largMM = hypot(pC2_x - pC1_x, pC2_y - pC1_y);
+        [pC1_x, pC1_y] = pixelToTable(cFull(1) - b * shortAxis(1), cFull(2) - b * shortAxis(2), tform);
+        [pC2_x, pC2_y] = pixelToTable(cFull(1) + b * shortAxis(1), cFull(2) + b * shortAxis(2), tform);
+        widthMM = hypot(pC2_x - pC1_x, pC2_y - pC1_y);
 
-        if abs(compMM - cfg.compDominoMM) > cfg.tolDominoMM || ...
-           abs(largMM - cfg.largDominoMM) > cfg.tolDominoMM
-            if cfg.mostrarDebugVisao
-                fprintf('[Visão] Candidato %d rejeitado (%.1f x %.1f mm)\n', k, compMM, largMM);
+        if abs(lengthMM - cfg.dominoLengthMM) > cfg.dominoTolMM || ...
+           abs(widthMM  - cfg.dominoWidthMM)  > cfg.dominoTolMM
+            if cfg.showVisionDebug
+                fprintf('[Vision] Candidate %d rejected (%.1f x %.1f mm)\n', k, lengthMM, widthMM);
             end
             continue;
         end
 
-        % Isolar pintas pretas dentro do dominó
-        mascaraDom = (L == k);
-        pintasDom  = mascaraDom & ~bwBranco;
-        pintasDom  = imclose(pintasDom, strel('disk', 1));
-        pintasDom  = imfill(pintasDom, 'holes');
+        % Isolate black pips inside this domino
+        domMask = (L == k);
+        domPips = domMask & ~bwWhite;
+        domPips = imclose(domPips, strel('disk', 1));
+        domPips = imfill(domPips, 'holes');
 
-        statsPintas = regionprops(pintasDom, 'Centroid', 'EquivDiameter', 'Circularity');
-        if isempty(statsPintas)
+        pipStats = regionprops(domPips, 'Centroid', 'EquivDiameter', 'Circularity');
+        if isempty(pipStats)
             continue;
         end
 
-        ptsPintasPx = [];
-        for p = 1:numel(statsPintas)
-            cpFull = statsPintas(p).Centroid + [offsetX, 0];
-            rp = statsPintas(p).EquivDiameter / 2;
+        pipPtsPx = [];
+        for p = 1:numel(pipStats)
+            cpFull = pipStats(p).Centroid + [offsetX, 0];
+            rp = pipStats(p).EquivDiameter / 2;
 
-            [cp_x, cp_y]       = pixelParaMesa(cpFull(1), cpFull(2), tform);
-            [edge_x, edge_y]   = pixelParaMesa(cpFull(1) + rp, cpFull(2), tform);
+            [cp_x, cp_y]     = pixelToTable(cpFull(1), cpFull(2), tform);
+            [edge_x, edge_y] = pixelToTable(cpFull(1) + rp, cpFull(2), tform);
             diamMM = 2 * hypot(edge_x - cp_x, edge_y - cp_y);
 
-            if diamMM >= cfg.minDiamPintaMM && diamMM <= cfg.maxDiamPintaMM && ...
-               statsPintas(p).Circularity >= cfg.minCircPinta
-                ptsPintasPx(end+1, :) = cpFull; %#ok<AGROW>
+            if diamMM >= cfg.minPipDiamMM && diamMM <= cfg.maxPipDiamMM && ...
+               pipStats(p).Circularity >= cfg.minPipCirc
+                pipPtsPx(end+1, :) = cpFull; %#ok<AGROW>
             end
         end
 
-        if size(ptsPintasPx, 1) < 2
+        if size(pipPtsPx, 1) < 2
             continue;
         end
 
-        proj = (ptsPintasPx - cFull) * eixoLongo';
+        proj = (pipPtsPx - cFull) * longAxis';
         num1 = sum(proj < 0);
         num2 = sum(proj >= 0);
 
-        if num1 < cfg.minValorPeca || num1 > cfg.maxValorPeca || ...
-           num2 < cfg.minValorPeca || num2 > cfg.maxValorPeca
-            if cfg.mostrarDebugVisao
-                fprintf('[Visão] Candidato %d leitura fora de [%d..%d]: [%d|%d]\n', ...
-                        k, cfg.minValorPeca, cfg.maxValorPeca, num1, num2);
+        if num1 < cfg.minPipValue || num1 > cfg.maxPipValue || ...
+           num2 < cfg.minPipValue || num2 > cfg.maxPipValue
+            if cfg.showVisionDebug
+                fprintf('[Vision] Candidate %d out-of-range reading [%d|%d]\n', k, num1, num2);
             end
             continue;
         end
 
-        c1_px = cFull - (0.5 * a) * eixoLongo;
-        c2_px = cFull + (0.5 * a) * eixoLongo;
+        c1_px = cFull - (0.5 * a) * longAxis;
+        c2_px = cFull + (0.5 * a) * longAxis;
 
-        [cx_mm, cy_mm]   = pixelParaMesa(cFull(1), cFull(2), tform);
-        [c1x_mm, c1y_mm] = pixelParaMesa(c1_px(1), c1_px(2), tform);
-        [c2x_mm, c2y_mm] = pixelParaMesa(c2_px(1), c2_px(2), tform);
+        [cx_mm, cy_mm]   = pixelToTable(cFull(1), cFull(2), tform);
+        [c1x_mm, c1y_mm] = pixelToTable(c1_px(1), c1_px(2), tform);
+        [c2x_mm, c2y_mm] = pixelToTable(c2_px(1), c2_px(2), tform);
 
-        angulo_mm = atan2d(c2y_mm - c1y_mm, c2x_mm - c1x_mm);
+        angle_mm = atan2d(c2y_mm - c1y_mm, c2x_mm - c1x_mm);
 
-        kValid = kValid + 1;
-        dominos(kValid).id         = kValid;
-        dominos(kValid).num1       = num1;
-        dominos(kValid).num2       = num2;
-        dominos(kValid).centro_mm  = [cx_mm, cy_mm];
-        dominos(kValid).centro1_mm = [c1x_mm, c1y_mm];
-        dominos(kValid).centro2_mm = [c2x_mm, c2y_mm];
-        dominos(kValid).angulo_mm  = angulo_mm;
-        dominos(kValid).centro_px  = cFull;
-        dominos(kValid).centro1_px = c1_px;
-        dominos(kValid).centro2_px = c2_px;
+        validCount = validCount + 1;
+        dominoes(validCount).id         = validCount;
+        dominoes(validCount).num1       = num1;
+        dominoes(validCount).num2       = num2;
+        dominoes(validCount).center_mm  = [cx_mm, cy_mm];
+        dominoes(validCount).center1_mm = [c1x_mm, c1y_mm];
+        dominoes(validCount).center2_mm = [c2x_mm, c2y_mm];
+        dominoes(validCount).angle_mm   = angle_mm;
+        dominoes(validCount).center_px  = cFull;
+        dominoes(validCount).center1_px = c1_px;
+        dominoes(validCount).center2_px = c2_px;
     end
 end
 
-function bwSeparado = separarBlobsEncostados(bwSolido, offsetX, tform, cfg)
-% Se um componente ligado for maior do que um único dominó (60x30 mm), tenta
-% separá-lo por abertura morfológica ou corte perpendicular no ponto médio.
-    bwSeparado = bwSolido;
-    [L, n] = bwlabel(bwSolido);
+function bwSplit = splitTouchingBlobs(bwSolid, offsetX, tform, cfg)
+% Attempts to split oversized connected blobs (e.g., two dominoes pushed flush together).
+    bwSplit = bwSolid;
+    [L, n] = bwlabel(bwSolid);
     if n == 0
         return;
     end
 
     stats = regionprops(L, 'Centroid', 'Orientation', 'MajorAxisLength', 'MinorAxisLength');
-    fatorRetangulo = sqrt(3) / 2;
+    rectFactor = sqrt(3) / 2;
 
     for k = 1:n
         cFull = stats(k).Centroid + [offsetX, 0];
         ori   = stats(k).Orientation;
-        a     = (stats(k).MajorAxisLength / 2) * fatorRetangulo;
-        b     = (stats(k).MinorAxisLength / 2) * fatorRetangulo;
+        a     = (stats(k).MajorAxisLength / 2) * rectFactor;
+        b     = (stats(k).MinorAxisLength / 2) * rectFactor;
 
-        eixoLongo = [cosd(ori), -sind(ori)];
-        eixoCurto = [sind(ori),  cosd(ori)];
+        longAxis  = [cosd(ori), -sind(ori)];
+        shortAxis = [sind(ori),  cosd(ori)];
 
-        [pL1_x, pL1_y] = pixelParaMesa(cFull(1) - a * eixoLongo(1), cFull(2) - a * eixoLongo(2), tform);
-        [pL2_x, pL2_y] = pixelParaMesa(cFull(1) + a * eixoLongo(1), cFull(2) + a * eixoLongo(2), tform);
-        compMM = hypot(pL2_x - pL1_x, pL2_y - pL1_y);
+        [pL1_x, pL1_y] = pixelToTable(cFull(1) - a * longAxis(1),  cFull(2) - a * longAxis(2),  tform);
+        [pL2_x, pL2_y] = pixelToTable(cFull(1) + a * longAxis(1),  cFull(2) + a * longAxis(2),  tform);
+        lengthMM = hypot(pL2_x - pL1_x, pL2_y - pL1_y);
 
-        [pC1_x, pC1_y] = pixelParaMesa(cFull(1) - b * eixoCurto(1), cFull(2) - b * eixoCurto(2), tform);
-        [pC2_x, pC2_y] = pixelParaMesa(cFull(1) + b * eixoCurto(1), cFull(2) + b * eixoCurto(2), tform);
-        largMM = hypot(pC2_x - pC1_x, pC2_y - pC1_y);
+        [pC1_x, pC1_y] = pixelToTable(cFull(1) - b * shortAxis(1), cFull(2) - b * shortAxis(2), tform);
+        [pC2_x, pC2_y] = pixelToTable(cFull(1) + b * shortAxis(1), cFull(2) + b * shortAxis(2), tform);
+        widthMM = hypot(pC2_x - pC1_x, pC2_y - pC1_y);
 
-        if compMM <= cfg.compDominoMM + cfg.tolDominoMM && ...
-           largMM <= cfg.largDominoMM + cfg.tolDominoMM
+        if lengthMM <= cfg.dominoLengthMM + cfg.dominoTolMM && ...
+           widthMM  <= cfg.dominoWidthMM  + cfg.dominoTolMM
             continue;
         end
 
         blobMask = (L == k);
-        separou = false;
+        didSplit = false;
 
-        % Tentar abertura morfológica ligeira apenas neste blob sobredimensionado
         for r = [3, 5]
             cand = imopen(blobMask, strel('disk', r));
-            cand = bwareaopen(cand, cfg.areaMinBlobPx);
+            cand = bwareaopen(cand, cfg.minBlobAreaPx);
             [~, nSub] = bwlabel(cand);
             if nSub >= 2
-                bwSeparado(blobMask) = false;
-                bwSeparado = bwSeparado | cand;
-                separou = true;
+                bwSplit(blobMask) = false;
+                bwSplit = bwSplit | cand;
+                didSplit = true;
                 break;
             end
         end
 
-        % Caso especial: 2 dominós colineares perfeitamente encostados (~120x30 mm)
-        if ~separou && abs(compMM - 2 * cfg.compDominoMM) <= 2 * cfg.tolDominoMM && ...
-           abs(largMM - cfg.largDominoMM) <= cfg.tolDominoMM
+        % Collinear pair pushed flush end-to-end (~120x30 mm): bisect along midpoint
+        if ~didSplit && abs(lengthMM - 2 * cfg.dominoLengthMM) <= 2 * cfg.dominoTolMM && ...
+           abs(widthMM - cfg.dominoWidthMM) <= cfg.dominoTolMM
             [ys, xs] = find(blobMask);
             cLocal = stats(k).Centroid;
-            proj = (xs - cLocal(1)) * eixoLongo(1) + (ys - cLocal(2)) * eixoLongo(2);
-            corte = abs(proj) <= 1.5;
-            idxCorte = sub2ind(size(bwSeparado), ys(corte), xs(corte));
-            bwSeparado(idxCorte) = false;
+            proj = (xs - cLocal(1)) * longAxis(1) + (ys - cLocal(2)) * longAxis(2);
+            cut = abs(proj) <= 1.5;
+            cutIdx = sub2ind(size(bwSplit), ys(cut), xs(cut));
+            bwSplit(cutIdx) = false;
         end
     end
 end
 
-%% ==================== RECONSTRUÇÃO DA MONTAGEM (LADO DIREITO) ====================
+%% ==================== BOARD CHAIN RECONSTRUCTION (RIGHT HALF) ====================
 
-function [extremidades, pontasInfo, dominosDireita] = detetarExtremidadesDireita(imgDireita, offsetX, tform, cfg)
-% Analisa a montagem horizontal no lado direito e devolve:
-%   - extremidades: [ponta1, ponta2] ou [] se não houver peças
-%   - pontasInfo:   struct array (2 elementos) com valor, centro_meia_mm,
-%                   dir_saida_mm e centro_meia_px.
-    dominosDireita = detetarDominosZona(imgDireita, offsetX, tform, cfg);
-    n = numel(dominosDireita);
+function [openEnds, endsInfo, rightDominoes] = detectRightOpenEnds(imgRight, offsetX, tform, cfg)
+% Analyzes the horizontal chain on the right half and returns:
+%   - openEnds: [end1, end2] or [] if the board is empty
+%   - endsInfo: 2-element struct array with value, half_center_mm, out_dir_mm, half_center_px
+    rightDominoes = detectDominoesInRegion(imgRight, offsetX, tform, cfg);
+    n = numel(rightDominoes);
 
     if n == 0
-        extremidades = [];
-        pontasInfo = struct([]);
+        openEnds = [];
+        endsInfo = struct([]);
         return;
     end
 
     if n == 1
-        d = dominosDireita(1);
-        u12 = normalizarVetor(d.centro2_mm - d.centro1_mm);
-        pontasInfo = [ ...
-            criarPontaStruct(1, d.num1, d.centro1_mm, -u12, d.centro1_px), ...
-            criarPontaStruct(1, d.num2, d.centro2_mm,  u12, d.centro2_px) ...
+        d = rightDominoes(1);
+        u12 = normalizeVec(d.center2_mm - d.center1_mm);
+        endsInfo = [ ...
+            makeEndStruct(1, d.num1, d.center1_mm, -u12, d.center1_px), ...
+            makeEndStruct(1, d.num2, d.center2_mm,  u12, d.center2_px) ...
         ];
-        extremidades = [d.num1, d.num2];
+        openEnds = [d.num1, d.num2];
         return;
     end
 
-    % Construir todas as ligações candidatas entre meias-peças de dominós distintos
-    arestas = struct('i', {}, 'j', {}, 'a', {}, 'b', {}, 'dist', {});
+    % Build candidate links between half-dominoes of distinct pieces
+    edges = struct('i', {}, 'j', {}, 'a', {}, 'b', {}, 'dist', {});
     for i = 1:(n - 1)
-        ci = {dominosDireita(i).centro1_mm, dominosDireita(i).centro2_mm};
+        ci = {rightDominoes(i).center1_mm, rightDominoes(i).center2_mm};
         for j = (i + 1):n
-            cj = {dominosDireita(j).centro1_mm, dominosDireita(j).centro2_mm};
-            melhorDist = inf;
-            melhorA = 1;
-            melhorB = 1;
+            cj = {rightDominoes(j).center1_mm, rightDominoes(j).center2_mm};
+            bestDist = inf;
+            bestA = 1;
+            bestB = 1;
             for a = 1:2
                 for b = 1:2
                     distAB = norm(ci{a} - cj{b});
-                    if distAB < melhorDist
-                        melhorDist = distAB;
-                        melhorA = a;
-                        melhorB = b;
+                    if distAB < bestDist
+                        bestDist = distAB;
+                        bestA = a;
+                        bestB = b;
                     end
                 end
             end
-            if melhorDist <= cfg.limiarLigacaoMM
-                idx = numel(arestas) + 1;
-                arestas(idx).i = i;
-                arestas(idx).j = j;
-                arestas(idx).a = melhorA;
-                arestas(idx).b = melhorB;
-                arestas(idx).dist = melhorDist;
+            if bestDist <= cfg.linkThresholdMM
+                idx = numel(edges) + 1;
+                edges(idx).i = i;
+                edges(idx).j = j;
+                edges(idx).a = bestA;
+                edges(idx).b = bestB;
+                edges(idx).dist = bestDist;
             end
         end
     end
 
-    % Ordenar por distância crescente e construir cadeia linear (árvore com grau <= 2)
-    if ~isempty(arestas)
-        [~, ordem] = sort([arestas.dist]);
-        arestas = arestas(ordem);
+    % Sort ascending by distance and build a linear spanning path (degree <= 2)
+    if ~isempty(edges)
+        [~, order] = sort([edges.dist]);
+        edges = edges(order);
     end
 
     compId = 1:n;
-    metadeUsada = false(n, 2);
-    grau = zeros(n, 1);
-    metadeLigada = zeros(n, 1);
+    halfUsed = false(n, 2);
+    degree = zeros(n, 1);
+    linkedHalf = zeros(n, 1);
 
-    for k = 1:numel(arestas)
-        e = arestas(k);
+    for k = 1:numel(edges)
+        e = edges(k);
         if compId(e.i) == compId(e.j)
-            continue; % Evitar ciclos
+            continue;
         end
-        if metadeUsada(e.i, e.a) || metadeUsada(e.j, e.b)
-            continue; % Cada meia-peça liga no máximo a outra
+        if halfUsed(e.i, e.a) || halfUsed(e.j, e.b)
+            continue;
         end
-        if grau(e.i) >= 2 || grau(e.j) >= 2
-            continue; % Cadeia linear de dominó tem no máximo grau 2
+        if degree(e.i) >= 2 || degree(e.j) >= 2
+            continue;
         end
 
-        % Aceitar ligação
         oldComp = compId(e.j);
         newComp = compId(e.i);
         compId(compId == oldComp) = newComp;
 
-        metadeUsada(e.i, e.a) = true;
-        metadeUsada(e.j, e.b) = true;
-        grau(e.i) = grau(e.i) + 1;
-        grau(e.j) = grau(e.j) + 1;
+        halfUsed(e.i, e.a) = true;
+        halfUsed(e.j, e.b) = true;
+        degree(e.i) = degree(e.i) + 1;
+        degree(e.j) = degree(e.j) + 1;
 
-        metadeLigada(e.i) = e.a;
-        metadeLigada(e.j) = e.b;
+        linkedHalf(e.i) = e.a;
+        linkedHalf(e.j) = e.b;
     end
 
-    % Escolher a maior componente conexa (ignora eventuais peças soltas na mesa)
-    compsUnicas = unique(compId);
-    melhorComp = compsUnicas(1);
-    melhorTam = 0;
-    for c = compsUnicas
-        tam = sum(compId == c);
-        if tam > melhorTam
-            melhorTam = tam;
-            melhorComp = c;
+    % Select the largest connected component
+    uniqueComps = unique(compId);
+    bestComp = uniqueComps(1);
+    bestSize = 0;
+    for c = uniqueComps
+        sz = sum(compId == c);
+        if sz > bestSize
+            bestSize = sz;
+            bestComp = c;
         end
     end
 
-    membros = find(compId == melhorComp);
-    if numel(membros) == 1
-        d = dominosDireita(membros(1));
-        u12 = normalizarVetor(d.centro2_mm - d.centro1_mm);
-        pontasInfo = [ ...
-            criarPontaStruct(membros(1), d.num1, d.centro1_mm, -u12, d.centro1_px), ...
-            criarPontaStruct(membros(1), d.num2, d.centro2_mm,  u12, d.centro2_px) ...
+    members = find(compId == bestComp);
+    if numel(members) == 1
+        d = rightDominoes(members(1));
+        u12 = normalizeVec(d.center2_mm - d.center1_mm);
+        endsInfo = [ ...
+            makeEndStruct(members(1), d.num1, d.center1_mm, -u12, d.center1_px), ...
+            makeEndStruct(members(1), d.num2, d.center2_mm,  u12, d.center2_px) ...
         ];
-        extremidades = [d.num1, d.num2];
+        openEnds = [d.num1, d.num2];
         return;
     end
 
-    nosExtremos = membros(grau(membros) == 1);
-    if numel(nosExtremos) ~= 2
-        % Fallback defensivo: usar os dois nós mais distantes da componente
+    endNodes = members(degree(members) == 1);
+    if numel(endNodes) ~= 2
         maxD = -1;
-        nosExtremos = [membros(1), membros(end)];
-        for ii = 1:numel(membros)
-            for jj = (ii + 1):numel(membros)
-                distIJ = norm(dominosDireita(membros(ii)).centro_mm - dominosDireita(membros(jj)).centro_mm);
+        endNodes = [members(1), members(end)];
+        for ii = 1:numel(members)
+            for jj = (ii + 1):numel(members)
+                distIJ = norm(rightDominoes(members(ii)).center_mm - rightDominoes(members(jj)).center_mm);
                 if distIJ > maxD
                     maxD = distIJ;
-                    nosExtremos = [membros(ii), membros(jj)];
+                    endNodes = [members(ii), members(jj)];
                 end
             end
         end
     end
 
-    pontasInfo = repmat(criarPontaStruct(0, 0, [0, 0], [0, 1], [0, 0]), 1, 2);
+    endsInfo = repmat(makeEndStruct(0, 0, [0, 0], [0, 1], [0, 0]), 1, 2);
     for p = 1:2
-        idxDom = nosExtremos(p);
-        d = dominosDireita(idxDom);
-        aUsed = metadeLigada(idxDom);
+        domIdx = endNodes(p);
+        d = rightDominoes(domIdx);
+        aUsed = linkedHalf(domIdx);
         if aUsed == 0
             aUsed = 1;
         end
         aFree = 3 - aUsed;
 
-        [valFree, cFreeMM, cFreePx] = obterMetadeDomino(d, aFree);
-        [~, cUsedMM, ~] = obterMetadeDomino(d, aUsed);
+        [valFree, cFreeMM, cFreePx] = getDominoHalf(d, aFree);
+        [~, cUsedMM, ~] = getDominoHalf(d, aUsed);
 
-        dirSaida = normalizarVetor(cFreeMM - cUsedMM);
-        pontasInfo(p) = criarPontaStruct(idxDom, valFree, cFreeMM, dirSaida, cFreePx);
+        outDir = normalizeVec(cFreeMM - cUsedMM);
+        endsInfo(p) = makeEndStruct(domIdx, valFree, cFreeMM, outDir, cFreePx);
     end
 
-    extremidades = [pontasInfo(1).valor, pontasInfo(2).valor];
+    openEnds = [endsInfo(1).value, endsInfo(2).value];
 end
 
-function ponta = criarPontaStruct(domIdx, valor, centroMeiaMM, dirSaidaMM, centroMeiaPx)
-    ponta = struct( ...
+function endInfo = makeEndStruct(domIdx, value, halfCenterMM, outDirMM, halfCenterPx)
+    endInfo = struct( ...
         'domIdx', domIdx, ...
-        'valor', valor, ...
-        'centro_meia_mm', centroMeiaMM, ...
-        'dir_saida_mm', dirSaidaMM, ...
-        'centro_meia_px', centroMeiaPx);
+        'value', value, ...
+        'half_center_mm', halfCenterMM, ...
+        'out_dir_mm', outDirMM, ...
+        'half_center_px', halfCenterPx);
 end
 
-function [val, cMM, cPx] = obterMetadeDomino(d, metadeIdx)
-    if metadeIdx == 1
+function [val, cMM, cPx] = getDominoHalf(d, halfIdx)
+    if halfIdx == 1
         val = d.num1;
-        cMM = d.centro1_mm;
-        cPx = d.centro1_px;
+        cMM = d.center1_mm;
+        cPx = d.center1_px;
     else
         val = d.num2;
-        cMM = d.centro2_mm;
-        cPx = d.centro2_px;
+        cMM = d.center2_mm;
+        cPx = d.center2_px;
     end
 end
 
-%% ==================== LÓGICA DE DECISÃO E PLANEAMENTO ====================
+%% ==================== DECISION LOGIC & POSE PLANNING ====================
 
-function [jogada, temPecaCompativel, existePecaNoValor] = escolherEPlanearJogada( ...
-    tabelaPecas, extremidades, pontasInfo, dominosDireita, tamImg, meioX, tform, robCOMM, cfg)
-% Escolhe a jogada do robô sempre em linha reta horizontal (segundo o eixo Y):
-%   - Tabuleiro vazio []: escolhe a peça inicial [5|5] (ou aleatória se [5|5] não estiver
-%     no banco) e coloca-a em cfg.posInicialMontagemMM = [776.395, 226.375] a 90° (eixo Y).
-%   - Tabuleiro não vazio: filtra peças compatíveis com ponta1 ou ponta2, escolhe
-%     aleatoriamente entre as válidas e encaixa sempre em linha reta segundo o eixo Y.
+function [movePlan, hasValidMove, hasMatchingValue] = selectAndPlanMove( ...
+    piecesTable, openEnds, endsInfo, rightDominoes, imgSize, midX, tform, robCOMM, cfg)
+% Plans the robot move strictly in a horizontal line along the robot Y axis:
+%   - Empty board []: picks [5|5] (or random fallback) and places at [776.395, 226.375] at 90 deg.
+%   - Non-empty board: filters pieces matching openEnds, chooses randomly among valid
+%     candidates, and docks in-line along +Y or -Y with matching values adjacent.
 
-    jogada = [];
-    temPecaCompativel = false;
-    existePecaNoValor = false;
+    movePlan = [];
+    hasValidMove = false;
+    hasMatchingValue = false;
 
-    %% Caso 1: Montagem vazia -> procurar [5|5] e colocar em (776.395, 226.375) na horizontal (eixo Y)
-    if isempty(extremidades)
-        existePecaNoValor = true;
-        v1 = cfg.pecaInicial(1);
-        v2 = cfg.pecaInicial(2);
+    %% Case 1: Empty board -> pick [5|5] and place at initial pose along Y
+    if isempty(openEnds)
+        hasMatchingValue = true;
+        v1 = cfg.initialPiece(1);
+        v2 = cfg.initialPiece(2);
 
-        idxInicial = find((tabelaPecas.ValorA == v1 & tabelaPecas.ValorB == v2) | ...
-                          (tabelaPecas.ValorA == v2 & tabelaPecas.ValorB == v1));
+        initIdx = find((piecesTable.ValueA == v1 & piecesTable.ValueB == v2) | ...
+                       (piecesTable.ValueA == v2 & piecesTable.ValueB == v1));
 
-        todasAleatorias = randperm(height(tabelaPecas));
-        if ~isempty(idxInicial)
-            idxInicial = idxInicial(randperm(numel(idxInicial)));
-            restantes = setdiff(todasAleatorias, idxInicial, 'stable');
-            ordemPecas = [idxInicial(:)', restantes(:)'];
+        allRandom = randperm(height(piecesTable));
+        if ~isempty(initIdx)
+            initIdx = initIdx(randperm(numel(initIdx)));
+            remaining = setdiff(allRandom, initIdx, 'stable');
+            pieceOrder = [initIdx(:)', remaining(:)'];
         else
-            fprintf('[AVISO] Peça inicial [%d|%d] não detetada no lado esquerdo; a escolher outra peça disponível.\n', v1, v2);
-            ordemPecas = todasAleatorias;
+            fprintf('[WARNING] Initial piece [%d|%d] not found on the left half; picking a random available piece.\n', v1, v2);
+            pieceOrder = allRandom;
         end
 
-        X_place = cfg.posInicialMontagemMM(1);
-        Y_place = cfg.posInicialMontagemMM(2);
-        anguloPlace = cfg.anguloMontagemDeg; % 90° = segundo o eixo Y (horizontal na imagem)
-        alvoPx = transformPointsInverse(tform, [X_place, Y_place]);
+        X_place = cfg.initialBoardPosMM(1);
+        Y_place = cfg.initialBoardPosMM(2);
+        anglePlace = cfg.boardAxisAngleDeg; % 90 deg = along robot Y axis
+        targetPx = transformPointsInverse(tform, [X_place, Y_place]);
 
-        for idx = ordemPecas
-            peca = tabelaPecas(idx, :);
-            [X_pick, Y_pick] = pixelParaMesa(peca.X_px, peca.Y_px, tform);
-            [R_pick, R_place, usarWpRBase] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
+        for idx = pieceOrder
+            piece = piecesTable(idx, :);
+            [X_pick, Y_pick] = pixelToTable(piece.X_px, piece.Y_px, tform);
+            [R_pick, R_place, useWpRBase] = computeGripperAngles(piece.Angle, anglePlace, cfg);
 
-            if verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, X_place, Y_place, R_place, cfg)
-                jogada = construirJogadaStruct(peca, [], X_pick, Y_pick, R_pick, ...
-                                               X_place, Y_place, R_place, anguloPlace, ...
-                                               [0, 1], alvoPx, usarWpRBase, tform);
-                temPecaCompativel = true;
+            if checkPickPlaceReach(robCOMM, X_pick, Y_pick, R_pick, X_place, Y_place, R_place, cfg)
+                movePlan = buildMovePlanStruct(piece, [], X_pick, Y_pick, R_pick, ...
+                                               X_place, Y_place, R_place, anglePlace, ...
+                                               [0, 1], targetPx, useWpRBase, tform);
+                hasValidMove = true;
                 return;
             end
         end
         return;
     end
 
-    %% Caso 2: Já existem peças -> filtrar peças compatíveis com ponta1 ou ponta2 (sempre em linha reta no eixo Y)
-    p1 = extremidades(1);
-    p2 = extremidades(2);
+    %% Case 2: Board has pieces -> filter compatible pieces and dock strictly along Y
+    p1 = openEnds(1);
+    p2 = openEnds(2);
 
-    encaixaP1 = (tabelaPecas.ValorA == p1) | (tabelaPecas.ValorB == p1);
-    encaixaP2 = (tabelaPecas.ValorA == p2) | (tabelaPecas.ValorB == p2);
-    validas = find(encaixaP1 | encaixaP2);
+    matchesP1 = (piecesTable.ValueA == p1) | (piecesTable.ValueB == p1);
+    matchesP2 = (piecesTable.ValueA == p2) | (piecesTable.ValueB == p2);
+    validIdx = find(matchesP1 | matchesP2);
 
-    if isempty(validas)
+    if isempty(validIdx)
         return;
     end
-    existePecaNoValor = true;
+    hasMatchingValue = true;
 
-    % Gerar todos os pares (peça válida, ponta compatível) e baralhar aleatoriamente
-    pares = [];
-    for k = 1:numel(validas)
-        idxPeca = validas(k);
-        peca = tabelaPecas(idxPeca, :);
-        for p = 1:numel(pontasInfo)
-            valPonta = pontasInfo(p).valor;
-            if peca.ValorA == valPonta || peca.ValorB == valPonta
-                pares(end+1, :) = [idxPeca, p]; %#ok<AGROW>
+    pairs = [];
+    for k = 1:numel(validIdx)
+        pIdx = validIdx(k);
+        piece = piecesTable(pIdx, :);
+        for e = 1:numel(endsInfo)
+            endVal = endsInfo(e).value;
+            if piece.ValueA == endVal || piece.ValueB == endVal
+                pairs(end+1, :) = [pIdx, e]; %#ok<AGROW>
             end
         end
     end
 
-    if isempty(pares)
+    if isempty(pairs)
         return;
     end
 
-    % Seleção aleatória uniforme (equivalente a randi) com fallback para a outra ponta se necessário
-    ordemPares = randperm(size(pares, 1));
+    pairOrder = randperm(size(pairs, 1));
 
-    for m = ordemPares
-        idxPeca = pares(m, 1);
-        idxPonta = pares(m, 2);
-        peca = tabelaPecas(idxPeca, :);
-        ponta = pontasInfo(idxPonta);
+    for m = pairOrder
+        pIdx = pairs(m, 1);
+        eIdx = pairs(m, 2);
+        piece = piecesTable(pIdx, :);
+        endInfo = endsInfo(eIdx);
 
-        [X_pick, Y_pick] = pixelParaMesa(peca.X_px, peca.Y_px, tform);
+        [X_pick, Y_pick] = pixelToTable(piece.X_px, piece.Y_px, tform);
 
-        % Encaixe estritamente em linha reta horizontal (segundo o eixo Y do robô: +Y ou -Y)
-        sinalY = 1.0;
-        if ponta.dir_saida_mm(2) < 0
-            sinalY = -1.0;
+        % Strictly horizontal straight-line docking along robot Y (+Y or -Y)
+        signY = 1.0;
+        if endInfo.out_dir_mm(2) < 0
+            signY = -1.0;
         end
-        dirColoc = [0.0, sinalY];
+        placeDir = [0.0, signY];
 
-        % Centro da nova peça alinhado horizontalmente com a ponta livre (com folga de 4 mm)
-        centroMeiaEncaixeMM = ponta.centro_meia_mm + ...
-                              (cfg.largDominoMM + cfg.folgaEncaixeMM) * dirColoc;
-        centroNovoMM = centroMeiaEncaixeMM + (cfg.compDominoMM / 4) * dirColoc;
+        dockHalfCenterMM = endInfo.half_center_mm + ...
+                           (cfg.dominoWidthMM + cfg.dockingGapMM) * placeDir;
+        newCenterMM = dockHalfCenterMM + (cfg.dominoLengthMM / 4) * placeDir;
 
-        % Orientar o dominó a +90° ou -90° para o lado certo encostar à ponta
-        if peca.ValorA == ponta.valor && peca.ValorB ~= ponta.valor
-            anguloPlace = atan2d(dirColoc(2), dirColoc(1));
-        elseif peca.ValorB == ponta.valor && peca.ValorA ~= ponta.valor
-            anguloPlace = atan2d(-dirColoc(2), -dirColoc(1));
+        % Orient domino to +90 or -90 deg so the matching number faces the open end
+        if piece.ValueA == endInfo.value && piece.ValueB ~= endInfo.value
+            anglePlace = atan2d(placeDir(2), placeDir(1));
+        elseif piece.ValueB == endInfo.value && piece.ValueA ~= endInfo.value
+            anglePlace = atan2d(-placeDir(2), -placeDir(1));
         else
-            % Dupla compatível (ex: [4|4]): também colocada na horizontal em linha reta
-            anguloPlace = atan2d(dirColoc(2), dirColoc(1));
+            % Matching double: also placed horizontally in-line
+            anglePlace = atan2d(placeDir(2), placeDir(1));
         end
 
-        if ~posicaoDentroZonaDireita(centroNovoMM, anguloPlace, tamImg, meioX, tform, cfg)
+        if ~isInsideRightZone(newCenterMM, anglePlace, imgSize, midX, tform, cfg)
             continue;
         end
-        if haSobreposicao(centroNovoMM, dominosDireita, ponta.domIdx, cfg)
-            continue;
-        end
-
-        [R_pick, R_place, usarWpRBase] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
-
-        if ~verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, ...
-                                      centroNovoMM(1), centroNovoMM(2), R_place, cfg)
+        if hasOverlap(newCenterMM, rightDominoes, endInfo.domIdx, cfg)
             continue;
         end
 
-        alvoPx = transformPointsInverse(tform, centroNovoMM);
-        jogada = construirJogadaStruct(peca, ponta.valor, X_pick, Y_pick, R_pick, ...
-                                       centroNovoMM(1), centroNovoMM(2), R_place, ...
-                                       anguloPlace, dirColoc, alvoPx, usarWpRBase, tform);
-        temPecaCompativel = true;
+        [R_pick, R_place, useWpRBase] = computeGripperAngles(piece.Angle, anglePlace, cfg);
+
+        if ~checkPickPlaceReach(robCOMM, X_pick, Y_pick, R_pick, ...
+                                newCenterMM(1), newCenterMM(2), R_place, cfg)
+            continue;
+        end
+
+        targetPx = transformPointsInverse(tform, newCenterMM);
+        movePlan = buildMovePlanStruct(piece, endInfo.value, X_pick, Y_pick, R_pick, ...
+                                       newCenterMM(1), newCenterMM(2), R_place, ...
+                                       anglePlace, placeDir, targetPx, useWpRBase, tform);
+        hasValidMove = true;
         return;
     end
 end
 
-function jogada = construirJogadaStruct(peca, pontaAlvo, X_pick, Y_pick, R_pick, ...
-                                        X_place, Y_place, R_place, anguloPlace, dirColoc, alvoPx, usarWpRBase, tform)
-    eixo = [cosd(anguloPlace), sind(anguloPlace)];
-    c1MM = [X_place, Y_place] - 15 * eixo;
-    c2MM = [X_place, Y_place] + 15 * eixo;
+function movePlan = buildMovePlanStruct(piece, targetEnd, X_pick, Y_pick, R_pick, ...
+                                        X_place, Y_place, R_place, anglePlace, placeDir, targetPx, useWpRBase, tform)
+    axisVec = [cosd(anglePlace), sind(anglePlace)];
+    c1MM = [X_place, Y_place] - 15 * axisVec;
+    c2MM = [X_place, Y_place] + 15 * axisVec;
     c1Px = transformPointsInverse(tform, c1MM);
     c2Px = transformPointsInverse(tform, c2MM);
 
-    jogada = struct( ...
-        'peca', peca, ...
-        'pontaAlvo', pontaAlvo, ...
+    movePlan = struct( ...
+        'piece', piece, ...
+        'targetEnd', targetEnd, ...
         'X_pick', X_pick, ...
         'Y_pick', Y_pick, ...
         'R_pick', R_pick, ...
         'X_place', X_place, ...
         'Y_place', Y_place, ...
         'R_place', R_place, ...
-        'anguloPlace', anguloPlace, ...
-        'dirColoc', dirColoc, ...
-        'alvoPx', alvoPx, ...
-        'usarWaypointRBase', usarWpRBase, ...
+        'anglePlace', anglePlace, ...
+        'placeDir', placeDir, ...
+        'targetPx', targetPx, ...
+        'useWaypointRBase', useWpRBase, ...
         'c1Px', c1Px, ...
         'c2Px', c2Px);
 end
 
-function ok = posicaoDentroZonaDireita(centroMM, anguloDeg, tamImg, meioX, tform, cfg)
-% Verifica se o dominó completo cabe dentro da metade direita da imagem com margem.
-    altImg  = tamImg(1);
-    largImg = tamImg(2);
+function ok = isInsideRightZone(centerMM, angleDeg, imgSize, midX, tform, cfg)
+% Verifies that all 4 corners of the target domino stay inside the right half with margin.
+    imgH = imgSize(1);
+    imgW = imgSize(2);
 
-    eixoL = [cosd(anguloDeg), sind(anguloDeg)];
-    eixoC = [-eixoL(2), eixoL(1)];
+    longAxis  = [cosd(angleDeg), sind(angleDeg)];
+    shortAxis = [-longAxis(2), longAxis(1)];
 
-    cantosMM = [
-        centroMM + 30 * eixoL + 15 * eixoC;
-        centroMM + 30 * eixoL - 15 * eixoC;
-        centroMM - 30 * eixoL + 15 * eixoC;
-        centroMM - 30 * eixoL - 15 * eixoC
+    cornersMM = [
+        centerMM + 30 * longAxis + 15 * shortAxis;
+        centerMM + 30 * longAxis - 15 * shortAxis;
+        centerMM - 30 * longAxis + 15 * shortAxis;
+        centerMM - 30 * longAxis - 15 * shortAxis
     ];
 
-    cantosPx = transformPointsInverse(tform, cantosMM);
-    m = cfg.margemBordaPx;
+    cornersPx = transformPointsInverse(tform, cornersMM);
+    m = cfg.borderMarginPx;
 
-    ok = all(cantosPx(:, 1) >= (meioX + m)) && ...
-         all(cantosPx(:, 1) <= (largImg - m)) && ...
-         all(cantosPx(:, 2) >= m) && ...
-         all(cantosPx(:, 2) <= (altImg - m));
+    ok = all(cornersPx(:, 1) >= (midX + m)) && ...
+         all(cornersPx(:, 1) <= (imgW - m)) && ...
+         all(cornersPx(:, 2) >= m) && ...
+         all(cornersPx(:, 2) <= (imgH - m));
 end
 
-function colide = haSobreposicao(centroNovoMM, dominosDireita, idxPontaDom, cfg)
-% Garante distância mínima segura entre a nova peça e as peças existentes na montagem.
-    colide = false;
-    if isempty(dominosDireita)
+function collides = hasOverlap(newCenterMM, rightDominoes, endDomIdx, cfg)
+% Ensures safe clearance between the new piece and existing pieces on the board.
+    collides = false;
+    if isempty(rightDominoes)
         return;
     end
 
-    for k = 1:numel(dominosDireita)
-        d = dominosDireita(k);
-        if norm(centroNovoMM - d.centro_mm) < (cfg.compDominoMM - 10.0)
-            colide = true;
+    for k = 1:numel(rightDominoes)
+        d = rightDominoes(k);
+        if norm(newCenterMM - d.center_mm) < (cfg.dominoLengthMM - 10.0)
+            collides = true;
             return;
         end
-        if k ~= idxPontaDom
-            if norm(centroNovoMM - d.centro1_mm) < 38.0 || ...
-               norm(centroNovoMM - d.centro2_mm) < 38.0
-                colide = true;
+        if k ~= endDomIdx
+            if norm(newCenterMM - d.center1_mm) < 38.0 || ...
+               norm(newCenterMM - d.center2_mm) < 38.0
+                collides = true;
                 return;
             end
         end
     end
 end
 
-function [R_pick, R_place, usarWaypointRBase] = calcularAngulosGarra(angPickMundo, angPlaceMundo, cfg)
-% Escolhe entre agarrar a 0° ou 180° (mantendo a mesma diferença angular)
-% minimizando a torção REAL acumulada do punho J6 (d1 + d2) para não enrolar os tubos.
-    R1_a = envolverAngulo180(cfg.rBase + angPickMundo  + cfg.offsetAnguloGarraDeg);
-    R2_a = envolverAngulo180(cfg.rBase + angPlaceMundo + cfg.offsetAnguloGarraDeg);
+function [R_pick, R_place, useWaypointRBase] = computeGripperAngles(pickWorldAngle, placeWorldAngle, cfg)
+% Chooses between 0-deg and 180-deg symmetric grip orientations to minimize cumulative
+% J6 wrist twist (d1 + d2) during MOVL so pneumatic hoses never over-twist.
+    R1_a = wrapAngle180(cfg.rBase + pickWorldAngle  + cfg.gripperAngleOffsetDeg);
+    R2_a = wrapAngle180(cfg.rBase + placeWorldAngle + cfg.gripperAngleOffsetDeg);
 
-    R1_b = envolverAngulo180(R1_a + 180.0);
-    R2_b = envolverAngulo180(R2_a + 180.0);
+    R1_b = wrapAngle180(R1_a + 180.0);
+    R2_b = wrapAngle180(R2_a + 180.0);
 
-    % Em MOVL, o controlador roda pelo menor arco em cada troço:
-    %   d1 = arco de R_base até R_pick
-    %   d2 = arco de R_pick até R_place -> torção acumulada no Place = d1 + d2
-    d1_a = envolverAngulo180(R1_a - cfg.rBase);
-    d2_a = envolverAngulo180(R2_a - R1_a);
-    custoA = max(abs(d1_a), abs(d1_a + d2_a));
+    d1_a = wrapAngle180(R1_a - cfg.rBase);
+    d2_a = wrapAngle180(R2_a - R1_a);
+    costA = max(abs(d1_a), abs(d1_a + d2_a));
 
-    d1_b = envolverAngulo180(R1_b - cfg.rBase);
-    d2_b = envolverAngulo180(R2_b - R1_b);
-    custoB = max(abs(d1_b), abs(d1_b + d2_b));
+    d1_b = wrapAngle180(R1_b - cfg.rBase);
+    d2_b = wrapAngle180(R2_b - R1_b);
+    costB = max(abs(d1_b), abs(d1_b + d2_b));
 
-    if custoA <= custoB
+    if costA <= costB
         R_pick  = R1_a;
         R_place = R2_a;
-        torcaoAcumulada = abs(d1_a + d2_a);
+        cumTwist = abs(d1_a + d2_a);
     else
         R_pick  = R1_b;
         R_place = R2_b;
-        torcaoAcumulada = abs(d1_b + d2_b);
+        cumTwist = abs(d1_b + d2_b);
     end
 
-    % Se o caminho direto entre R_pick e R_place acumular > 170° face a R_base,
-    % passar por R_base a meio do voo em Z_SEGURO para limitar a torção a <= meia volta (180°)
-    usarWaypointRBase = (torcaoAcumulada > 170.0);
+    % Insert mid-flight R_base reset at Z_safe if direct MOVL would twist > 170 deg
+    useWaypointRBase = (cumTwist > 170.0);
 end
 
-function ok = verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, X_place, Y_place, R_place, cfg)
-% Consulta o controlador Fanuc via Check_Pos para garantir que ambos os alvos são alcançáveis.
-    if cfg.modoSimulacao || isempty(robCOMM)
+function ok = checkPickPlaceReach(robCOMM, X_pick, Y_pick, R_pick, X_place, Y_place, R_place, cfg)
+% Queries the Fanuc controller via Check_Pos to verify reachability of pick & place poses.
+    if cfg.simulationMode || isempty(robCOMM)
         ok = true;
         return;
     end
 
-    stPickSeg  = strtrim(Check_Pos(robCOMM, X_pick,  Y_pick,  cfg.zSeguro, cfg.wVertical, cfg.pVertical, R_pick));
-    stPick     = strtrim(Check_Pos(robCOMM, X_pick,  Y_pick,  cfg.zPegar,  cfg.wVertical, cfg.pVertical, R_pick));
-    stPlaceSeg = strtrim(Check_Pos(robCOMM, X_place, Y_place, cfg.zSeguro, cfg.wVertical, cfg.pVertical, R_place));
-    stPlace    = strtrim(Check_Pos(robCOMM, X_place, Y_place, cfg.zPousar, cfg.wVertical, cfg.pVertical, R_place));
+    stPickSafe  = strtrim(Check_Pos(robCOMM, X_pick,  Y_pick,  cfg.zSafe,  cfg.wVertical, cfg.pVertical, R_pick));
+    stPick      = strtrim(Check_Pos(robCOMM, X_pick,  Y_pick,  cfg.zPick,  cfg.wVertical, cfg.pVertical, R_pick));
+    stPlaceSafe = strtrim(Check_Pos(robCOMM, X_place, Y_place, cfg.zSafe,  cfg.wVertical, cfg.pVertical, R_place));
+    stPlace     = strtrim(Check_Pos(robCOMM, X_place, Y_place, cfg.zPlace, cfg.wVertical, cfg.pVertical, R_place));
 
-    ok = ~isempty(stPickSeg)  && ~contains(stPickSeg,  'NOK', 'IgnoreCase', true) && ...
-         ~isempty(stPick)     && ~contains(stPick,     'NOK', 'IgnoreCase', true) && ...
-         ~isempty(stPlaceSeg) && ~contains(stPlaceSeg, 'NOK', 'IgnoreCase', true) && ...
-         ~isempty(stPlace)    && ~contains(stPlace,    'NOK', 'IgnoreCase', true);
+    ok = ~isempty(stPickSafe)  && ~contains(stPickSafe,  'NOK', 'IgnoreCase', true) && ...
+         ~isempty(stPick)      && ~contains(stPick,      'NOK', 'IgnoreCase', true) && ...
+         ~isempty(stPlaceSafe) && ~contains(stPlaceSafe, 'NOK', 'IgnoreCase', true) && ...
+         ~isempty(stPlace)     && ~contains(stPlace,     'NOK', 'IgnoreCase', true);
 end
 
-%% ==================== CONVERSÃO HOMOGRAFIA E UTILITÁRIOS ====================
+%% ==================== HOMOGRAPHY & GEOMETRY UTILITIES ====================
 
-function [x_mm, y_mm] = pixelParaMesa(x_px, y_px, tform)
-% Converte coordenadas em píxeis da imagem completa para milímetros no referencial do robô.
+function [x_mm, y_mm] = pixelToTable(x_px, y_px, tform)
+% Converts full-frame pixel coordinates to robot world millimeters.
     ptsMM = transformPointsForward(tform, [x_px(:), y_px(:)]);
     x_mm = ptsMM(:, 1);
     y_mm = ptsMM(:, 2);
 end
 
-function u = normalizarVetor(v)
+function u = normalizeVec(v)
     n = norm(v);
     if n < 1e-9
         u = [1, 0];
@@ -929,176 +919,164 @@ function u = normalizarVetor(v)
     end
 end
 
-function a = envolverAngulo180(ang)
+function a = wrapAngle180(ang)
     a = mod(ang + 180.0, 360.0) - 180.0;
 end
 
-%% ==================== EXECUÇÃO FANUC (FANUCTOOLBOX) ====================
+%% ==================== FANUC EXECUTION (FANUCTOOLBOX) ====================
 
-function recolha = configurarPosicaoRecolha(robCOMM, jInit, posInit, tform, cameraParams, cfg)
-% Configura uma posição de recolha segura em Z alto, fora do campo de visão da câmara,
-% guardando o ângulo neutro J6 para desenrolar os tubos pneumáticos após cada jogada.
-    j6Neutro = envolverAngulo180(jInit(6));
-    recolha = struct('usarJuntas', false, ...
+function retract = configureRetractPose(robCOMM, jInit, posInit, tform, cameraParams, cfg)
+% Sets up a high-Z retract pose outside the camera FOV and stores the untwisted J6 angle.
+    j6Neutral = wrapAngle180(jInit(6));
+    retract = struct('useJoints', false, ...
                      'joints', jInit, ...
-                     'j6Neutro', j6Neutro, ...
-                     'cart', [cfg.posRecolhaCart, cfg.wVertical, cfg.pVertical, cfg.rBase]);
+                     'j6Neutral', j6Neutral, ...
+                     'cart', [cfg.retractCartXYZ, cfg.wVertical, cfg.pVertical, cfg.rBase]);
 
-    % Se a garra começou abaixo de Z_SEGURO, subir primeiro na vertical antes de qualquer deslocação
-    if posInit(1, 3) < cfg.zSeguro - 2.0
-        moverCartAbs(robCOMM, posInit(1, 1), posInit(1, 2), cfg.zSeguro, ...
-                     posInit(2, 1), posInit(2, 2), posInit(2, 3), cfg.velAproximacao, cfg);
+    % Lift purely vertically first if starting below Z_safe
+    if posInit(1, 3) < cfg.zSafe - 2.0
+        moveCartAbsSafe(robCOMM, posInit(1, 1), posInit(1, 2), cfg.zSafe, ...
+                        posInit(2, 1), posInit(2, 2), posInit(2, 3), cfg.approachSpeed, cfg);
     end
 
-    imgSize = cameraParams.ImageSize; % [altura, largura]
-    altCalib  = imgSize(1);
-    largCalib = imgSize(2);
+    imgSize   = cameraParams.ImageSize; % [height, width]
+    calibH    = imgSize(1);
+    calibW    = imgSize(2);
 
     posPx = transformPointsInverse(tform, posInit(1, 1:2));
-    margem = 30;
-    dentroFOV = posPx(1) >= -margem && posPx(1) <= (largCalib + margem) && ...
-                posPx(2) >= -margem && posPx(2) <= (altCalib  + margem);
+    margin = 30;
+    insideFOV = posPx(1) >= -margin && posPx(1) <= (calibW + margin) && ...
+                posPx(2) >= -margin && posPx(2) <= (calibH + margin);
 
-    if ~dentroFOV && posInit(1, 3) >= cfg.zSeguro - 2.0
-        recolha.usarJuntas = true;
-        recolha.joints = jInit;
-        recolha.joints(6) = j6Neutro;
-        recolha.cart = [posInit(1, 1), posInit(1, 2), max(posInit(1, 3), cfg.zSeguro), ...
+    if ~insideFOV && posInit(1, 3) >= cfg.zSafe - 2.0
+        retract.useJoints = true;
+        retract.joints = jInit;
+        retract.joints(6) = j6Neutral;
+        retract.cart = [posInit(1, 1), posInit(1, 2), max(posInit(1, 3), cfg.zSafe), ...
                         cfg.wVertical, cfg.pVertical, cfg.rBase];
     else
-        st = strtrim(Check_Pos(robCOMM, recolha.cart(1), recolha.cart(2), recolha.cart(3), ...
-                               recolha.cart(4), recolha.cart(5), recolha.cart(6)));
+        st = strtrim(Check_Pos(robCOMM, retract.cart(1), retract.cart(2), retract.cart(3), ...
+                               retract.cart(4), retract.cart(5), retract.cart(6)));
         if isempty(st) || contains(st, 'NOK', 'IgnoreCase', true)
-            recolha.cart(1) = posInit(1, 1);
-            recolha.cart(2) = posInit(1, 2);
-            recolha.cart(3) = max(posInit(1, 3), cfg.zSeguro + 35.0);
+            retract.cart(1) = posInit(1, 1);
+            retract.cart(2) = posInit(1, 2);
+            retract.cart(3) = max(posInit(1, 3), cfg.zSafe + 35.0);
         end
     end
 end
 
-function executarPickAndPlaceFanuc(robCOMM, jogada, recolha, cfg)
-% Trajetória em portal (U invertido):
-%   - Sobe sempre na vertical para Z_SEGURO antes de viajar em X/Y;
-%   - Posiciona-se verticalmente por cima do alvo e só depois desce na vertical;
-%   - Confirma chegada física (Get_Cart_Abs) antes de fechar/abrir a garra;
-%   - Desenrola J6 de volta a j6Neutro logo após largar e subir a Z_SEGURO.
+function executePickAndPlaceFanuc(robCOMM, movePlan, retract, cfg)
+% Safe portal (inverted-U) Pick & Place trajectory:
+%   - Always rises vertically to Z_safe before any horizontal travel;
+%   - Positions directly above target at Z_safe before descending vertically;
+%   - Confirms physical arrival via Get_Cart_Abs before actuating the gripper;
+%   - Unwinds J6 back to j6Neutral in mid-air after releasing the piece.
     W = cfg.wVertical;
     P = cfg.pVertical;
 
-    % Garantir que o braço está a Z_SEGURO antes de iniciar deslocação horizontal
-    elevarVerticalSeNecessario(robCOMM, cfg);
+    liftVerticallyIfLow(robCOMM, cfg);
 
-    % --- 1. PICK (Lado Esquerdo: aproximação alta -> descida vertical -> fecho -> subida vertical) ---
+    % --- 1. PICK (Left Half) ---
     Gripper_Open(robCOMM, 1);
-    pause(cfg.tempoGarra);
+    pause(cfg.gripperPauseSec);
 
-    % 1.1 Ir a Z_SEGURO diretamente por cima da peça a agarrar
-    moverCartAbs(robCOMM, jogada.X_pick, jogada.Y_pick, cfg.zSeguro, W, P, jogada.R_pick, cfg.velViagem, cfg);
-
-    % 1.2 Descer ESTRITAMENTE na vertical até Z_PEGAR e aguardar estabilização física
-    moverCartAbs(robCOMM, jogada.X_pick, jogada.Y_pick, cfg.zPegar,  W, P, jogada.R_pick, cfg.velAproximacao, cfg);
+    moveCartAbsSafe(robCOMM, movePlan.X_pick, movePlan.Y_pick, cfg.zSafe, W, P, movePlan.R_pick, cfg.travelSpeed,   cfg);
+    moveCartAbsSafe(robCOMM, movePlan.X_pick, movePlan.Y_pick, cfg.zPick, W, P, movePlan.R_pick, cfg.approachSpeed, cfg);
     pause(0.2);
 
-    % 1.3 Fechar garra apenas com a peça já entre os dedos
     Gripper_Close(robCOMM, 1);
-    pause(cfg.tempoGarra);
+    pause(cfg.gripperPauseSec);
 
-    % 1.4 Subir ESTRITAMENTE na vertical até Z_SEGURO antes de mover para a direita
-    moverCartAbs(robCOMM, jogada.X_pick, jogada.Y_pick, cfg.zSeguro, W, P, jogada.R_pick, cfg.velAproximacao, cfg);
+    moveCartAbsSafe(robCOMM, movePlan.X_pick, movePlan.Y_pick, cfg.zSafe, W, P, movePlan.R_pick, cfg.approachSpeed, cfg);
 
-    % --- 2. PLACE (Lado Direito: voo alto horizontal -> descida vertical -> abertura -> subida vertical) ---
-    if jogada.usarWaypointRBase
-        xMid = 0.5 * (jogada.X_pick + jogada.X_place);
-        yMid = 0.5 * (jogada.Y_pick + jogada.Y_place);
-        moverCartAbs(robCOMM, xMid, yMid, cfg.zSeguro, W, P, cfg.rBase, cfg.velViagem, cfg);
+    % --- 2. PLACE (Right Half) ---
+    if movePlan.useWaypointRBase
+        xMid = 0.5 * (movePlan.X_pick + movePlan.X_place);
+        yMid = 0.5 * (movePlan.Y_pick + movePlan.Y_place);
+        moveCartAbsSafe(robCOMM, xMid, yMid, cfg.zSafe, W, P, cfg.rBase, cfg.travelSpeed, cfg);
     end
 
-    % 2.1 Posicionar-se em Z_SEGURO exatamente na vertical do ponto de encaixe
-    moverCartAbs(robCOMM, jogada.X_place, jogada.Y_place, cfg.zSeguro, W, P, jogada.R_place, cfg.velViagem, cfg);
-
-    % 2.2 Descer ESTRITAMENTE na vertical até à mesa (Z_POUSAR)
-    moverCartAbs(robCOMM, jogada.X_place, jogada.Y_place, cfg.zPousar, W, P, jogada.R_place, cfg.velAproximacao, cfg);
+    moveCartAbsSafe(robCOMM, movePlan.X_place, movePlan.Y_place, cfg.zSafe,  W, P, movePlan.R_place, cfg.travelSpeed,   cfg);
+    moveCartAbsSafe(robCOMM, movePlan.X_place, movePlan.Y_place, cfg.zPlace, W, P, movePlan.R_place, cfg.approachSpeed, cfg);
     pause(0.2);
 
-    % 2.3 Largar peça
     Gripper_Open(robCOMM, 1);
-    pause(cfg.tempoGarra);
+    pause(cfg.gripperPauseSec);
 
-    % 2.4 Subir ESTRITAMENTE na vertical até Z_SEGURO antes de rodar punho ou recolher
-    moverCartAbs(robCOMM, jogada.X_place, jogada.Y_place, cfg.zSeguro, W, P, jogada.R_place, cfg.velAproximacao, cfg);
+    moveCartAbsSafe(robCOMM, movePlan.X_place, movePlan.Y_place, cfg.zSafe,  W, P, movePlan.R_place, cfg.approachSpeed, cfg);
 
-    % --- 3. DESENROLAR TUBOS DO PUNHO J6 E RECOLHER FORA DA CÂMARA ---
-    desenrolarPunhoJ6(robCOMM, recolha.j6Neutro, cfg);
-    recolherForaCamara(robCOMM, recolha, cfg);
+    % --- 3. UNWIND J6 PNEUMATIC HOSES & RETRACT OUT OF CAMERA FOV ---
+    unwindWristJ6(robCOMM, retract.j6Neutral, cfg);
+    retractOutOfView(robCOMM, retract, cfg);
 end
 
-function elevarVerticalSeNecessario(robCOMM, cfg)
-% Se a garra estiver abaixo de Z_SEGURO, sobe primeiro na vertical mantendo X, Y, W, P, R.
-    posAtual = Get_Cart_Abs(robCOMM);
-    if ~isempty(posAtual) && size(posAtual, 1) >= 2 && posAtual(1, 3) < (cfg.zSeguro - 2.0)
-        moverCartAbs(robCOMM, posAtual(1, 1), posAtual(1, 2), cfg.zSeguro, ...
-                     posAtual(2, 1), posAtual(2, 2), posAtual(2, 3), cfg.velAproximacao, cfg);
+function liftVerticallyIfLow(robCOMM, cfg)
+% Lifts purely vertically to Z_safe if the tool is currently below Z_safe.
+    curPos = Get_Cart_Abs(robCOMM);
+    if ~isempty(curPos) && size(curPos, 1) >= 2 && curPos(1, 3) < (cfg.zSafe - 2.0)
+        moveCartAbsSafe(robCOMM, curPos(1, 1), curPos(1, 2), cfg.zSafe, ...
+                        curPos(2, 1), curPos(2, 2), curPos(2, 3), cfg.approachSpeed, cfg);
     end
 end
 
-function desenrolarPunhoJ6(robCOMM, j6Neutro, cfg)
-% Roda apenas a junta J6 no ar (em Z_SEGURO) de volta ao ângulo inicial sem torção dos tubos.
-    jAtual = Get_Joints(robCOMM);
-    if isempty(jAtual) || numel(jAtual) ~= 6
+function unwindWristJ6(robCOMM, j6Neutral, cfg)
+% Rotates only Joint 6 in mid-air (at Z_safe) back to its untwisted neutral angle.
+    curJoints = Get_Joints(robCOMM);
+    if isempty(curJoints) || numel(curJoints) ~= 6
         return;
     end
-    if abs(jAtual(6) - j6Neutro) > 2.0
-        fprintf('       [PUNHO J6] A compensar rotação dos tubos: %.1f° -> %.1f°\n', jAtual(6), j6Neutro);
-        jAlvo = jAtual;
-        jAlvo(6) = j6Neutro;
-        moverJuntasSeguro(robCOMM, jAlvo, cfg);
+    if abs(curJoints(6) - j6Neutral) > 2.0
+        fprintf('        [WRIST J6] Unwinding pneumatic hoses: %.1f deg -> %.1f deg\n', curJoints(6), j6Neutral);
+        targetJoints = curJoints;
+        targetJoints(6) = j6Neutral;
+        moveJointsSafe(robCOMM, targetJoints, cfg);
     end
 end
 
-function moverCartAbs(robCOMM, x, y, z, w, p, r, vel, cfg)
-% Limpa bytes antigos, executa Mov_Cart_Abs (16 argumentos), aguarda fim completo
-% sem timeout curto e confirma chegada física às coordenadas [x, y, z].
-    limparBufferTCP(robCOMM);
+function moveCartAbsSafe(robCOMM, x, y, z, w, p, r, vel, cfg)
+% Flushes stale TCP bytes, executes 16-arg Mov_Cart_Abs, waits for completion,
+% and verifies physical arrival via Get_Cart_Abs.
+    flushTCPBuffer(robCOMM);
     Mov_Cart_Abs(robCOMM, x, y, z, w, p, r, 0, 1, 1, 0, 0, 0, 1, vel, 1);
-    ok = WaitForFanucToStop(robCOMM, cfg.timeoutMovimentoSeg);
+    ok = WaitForFanucToStop(robCOMM, cfg.moveTimeoutSec);
     if ~ok
-        error('jogo_domino:FalhaMovimentoCart', ...
-              'Movimento cartesiano para (%.1f, %.1f, %.1f) não concluiu com sucesso.', x, y, z);
+        error('domino_game:CartMoveFailed', ...
+              'Cartesian move to (%.1f, %.1f, %.1f) did not complete successfully.', x, y, z);
     end
-    confirmarPosicaoCartesiana(robCOMM, [x, y, z], cfg.tolChegadaMM);
+    confirmCartesianArrival(robCOMM, [x, y, z], cfg.arrivalTolMM);
 end
 
-function moverJuntasSeguro(robCOMM, j, cfg)
-% Limpa bytes antigos, executa Mov_Joints (10 argumentos) e aguarda conclusão real.
-    limparBufferTCP(robCOMM);
-    Mov_Joints(robCOMM, j(1), j(2), j(3), j(4), j(5), j(6), 0, cfg.velJuntas, 1);
-    ok = WaitForFanucToStop(robCOMM, cfg.timeoutMovimentoSeg);
+function moveJointsSafe(robCOMM, j, cfg)
+% Flushes stale TCP bytes, executes 10-arg Mov_Joints, and waits for completion.
+    flushTCPBuffer(robCOMM);
+    Mov_Joints(robCOMM, j(1), j(2), j(3), j(4), j(5), j(6), 0, cfg.jointSpeed, 1);
+    ok = WaitForFanucToStop(robCOMM, cfg.moveTimeoutSec);
     if ~ok
-        error('jogo_domino:FalhaMovimentoJuntas', ...
-              'Movimento em juntas não concluiu com sucesso.');
+        error('domino_game:JointMoveFailed', ...
+              'Joint move did not complete successfully.');
     end
 end
 
-function confirmarPosicaoCartesiana(robCOMM, alvoXYZ, tolMM)
-% Confirma via Get_Cart_Abs que o robô atingiu fisicamente o ponto [X, Y, Z] e estabilizou.
+function confirmCartesianArrival(robCOMM, targetXYZ, tolMM)
+% Confirms via Get_Cart_Abs that the TCP has physically reached targetXYZ and settled.
     t0 = tic;
-    posAnt = [];
+    prevPos = [];
     while toc(t0) < 5.0
         pos = Get_Cart_Abs(robCOMM);
         if ~isempty(pos) && size(pos, 1) >= 1
             xyz = pos(1, 1:3);
-            erro = norm(xyz - alvoXYZ);
-            parado = ~isempty(posAnt) && (norm(xyz - posAnt) < 0.8);
-            if erro <= tolMM && (parado || erro <= 1.5)
+            err = norm(xyz - targetXYZ);
+            settled = ~isempty(prevPos) && (norm(xyz - prevPos) < 0.8);
+            if err <= tolMM && (settled || err <= 1.5)
                 return;
             end
-            posAnt = xyz;
+            prevPos = xyz;
         end
         pause(0.12);
     end
 end
 
-function limparBufferTCP(robCOMM)
+function flushTCPBuffer(robCOMM)
     if isstruct(robCOMM) && isfield(robCOMM, 'handle') && ...
        ~isempty(robCOMM.handle) && isvalid(robCOMM.handle) && ...
        robCOMM.handle.NumBytesAvailable > 0
@@ -1106,94 +1084,93 @@ function limparBufferTCP(robCOMM)
     end
 end
 
-function recolherForaCamara(robCOMM, recolha, cfg)
-% Recolhe sempre a altitude elevada (>= Z_SEGURO) para fora da câmara e garante J6 = j6Neutro.
-    elevarVerticalSeNecessario(robCOMM, cfg);
-    c = recolha.cart;
-    moverCartAbs(robCOMM, c(1), c(2), c(3), c(4), c(5), c(6), cfg.velViagem, cfg);
-    if recolha.usarJuntas
-        moverJuntasSeguro(robCOMM, recolha.joints, cfg);
+function retractOutOfView(robCOMM, retract, cfg)
+% Retracts horizontally at high safe altitude (>= Z_safe) outside camera FOV and resets J6.
+    liftVerticallyIfLow(robCOMM, cfg);
+    c = retract.cart;
+    moveCartAbsSafe(robCOMM, c(1), c(2), c(3), c(4), c(5), c(6), cfg.travelSpeed, cfg);
+    if retract.useJoints
+        moveJointsSafe(robCOMM, retract.joints, cfg);
     else
-        desenrolarPunhoJ6(robCOMM, recolha.j6Neutro, cfg);
+        unwindWristJ6(robCOMM, retract.j6Neutral, cfg);
     end
 end
 
-function fecharComSeguranca(robCOMM)
+function safeCloseComm(robCOMM)
     try
         if isstruct(robCOMM) && isfield(robCOMM, 'handle') && ...
            ~isempty(robCOMM.handle) && isvalid(robCOMM.handle)
             Comm_Close(robCOMM);
-            fprintf('Comunicação com o Fanuc fechada com segurança.\n');
+            fprintf('Fanuc communication closed safely.\n');
         end
     catch ME
-        warning('jogo_domino:ErroFecho', 'Erro ao fechar comunicação: %s', ME.message);
+        warning('domino_game:CloseError', 'Error closing communication: %s', ME.message);
     end
 end
 
-%% ==================== VISUALIZAÇÃO DE DEPURAÇÃO ====================
+%% ==================== DEBUG VISUALIZATION ====================
 
-function hFig = atualizarVisualizacao(hFig, img, meioX, dominosEsq, dominosDir, extremidades, jogada, cfg)
+function hFig = updateVisualization(hFig, img, midX, leftDominoes, rightDominoes, openEnds, movePlan, cfg)
     if isempty(hFig) || ~ishandle(hFig)
-        hFig = figure('Name', 'Jogo de Dominó - Visão Fanuc', 'NumberTitle', 'off');
+        hFig = figure('Name', 'Fanuc Domino Game - Vision', 'NumberTitle', 'off');
     end
     figure(hFig);
     imshow(img);
     hold on;
 
-    [altImg, ~, ~] = size(img);
-    plot([meioX, meioX], [1, altImg], 'c--', 'LineWidth', 2);
-    text(meioX / 2, 22, 'ESQUERDA: Banco de Peças', 'Color', 'c', ...
+    [imgH, ~, ~] = size(img);
+    plot([midX, midX], [1, imgH], 'c--', 'LineWidth', 2);
+    text(midX / 2, 22, 'LEFT: Available Pieces', 'Color', 'c', ...
          'FontWeight', 'bold', 'BackgroundColor', 'k', 'HorizontalAlignment', 'center');
-    text(meioX + meioX / 2, 22, 'DIREITA: Montagem', 'Color', 'c', ...
+    text(midX + midX / 2, 22, 'RIGHT: Assembly Board', 'Color', 'c', ...
          'FontWeight', 'bold', 'BackgroundColor', 'k', 'HorizontalAlignment', 'center');
 
-    % Desenhar peças disponíveis (esquerda)
-    for i = 1:numel(dominosEsq)
-        d = dominosEsq(i);
-        cor = 'y';
-        if ~isempty(jogada) && d.id == jogada.peca.ID
-            cor = 'g';
+    % Draw available pieces (left half)
+    for i = 1:numel(leftDominoes)
+        d = leftDominoes(i);
+        color = 'y';
+        if ~isempty(movePlan) && d.id == movePlan.piece.ID
+            color = 'g';
         end
-        plot([d.centro1_px(1), d.centro2_px(1)], [d.centro1_px(2), d.centro2_px(2)], ...
-             '-', 'Color', cor, 'LineWidth', 2);
-        text(d.centro1_px(1), d.centro1_px(2), num2str(d.num1), 'Color', 'w', ...
+        plot([d.center1_px(1), d.center2_px(1)], [d.center1_px(2), d.center2_px(2)], ...
+             '-', 'Color', color, 'LineWidth', 2);
+        text(d.center1_px(1), d.center1_px(2), num2str(d.num1), 'Color', 'w', ...
              'FontWeight', 'bold', 'BackgroundColor', 'r', 'HorizontalAlignment', 'center');
-        text(d.centro2_px(1), d.centro2_px(2), num2str(d.num2), 'Color', 'w', ...
+        text(d.center2_px(1), d.center2_px(2), num2str(d.num2), 'Color', 'w', ...
              'FontWeight', 'bold', 'BackgroundColor', 'b', 'HorizontalAlignment', 'center');
     end
 
-    % Desenhar montagem atual (direita)
-    for i = 1:numel(dominosDir)
-        d = dominosDir(i);
-        plot([d.centro1_px(1), d.centro2_px(1)], [d.centro1_px(2), d.centro2_px(2)], ...
+    % Draw current assembly (right half)
+    for i = 1:numel(rightDominoes)
+        d = rightDominoes(i);
+        plot([d.center1_px(1), d.center2_px(1)], [d.center1_px(2), d.center2_px(2)], ...
              'm-', 'LineWidth', 2);
-        text(d.centro1_px(1), d.centro1_px(2), num2str(d.num1), 'Color', 'w', ...
+        text(d.center1_px(1), d.center1_px(2), num2str(d.num1), 'Color', 'w', ...
              'FontWeight', 'bold', 'BackgroundColor', 'r', 'HorizontalAlignment', 'center');
-        text(d.centro2_px(1), d.centro2_px(2), num2str(d.num2), 'Color', 'w', ...
+        text(d.center2_px(1), d.center2_px(2), num2str(d.num2), 'Color', 'w', ...
              'FontWeight', 'bold', 'BackgroundColor', 'b', 'HorizontalAlignment', 'center');
     end
 
-    % Desenhar alvo planeado na montagem
-    if ~isempty(jogada)
-        plot(jogada.alvoPx(1), jogada.alvoPx(2), 'g+', 'MarkerSize', 14, 'LineWidth', 2);
-        plot([jogada.c1Px(1), jogada.c2Px(1)], [jogada.c1Px(2), jogada.c2Px(2)], ...
+    % Draw planned target placement
+    if ~isempty(movePlan)
+        plot(movePlan.targetPx(1), movePlan.targetPx(2), 'g+', 'MarkerSize', 14, 'LineWidth', 2);
+        plot([movePlan.c1Px(1), movePlan.c2Px(1)], [movePlan.c1Px(2), movePlan.c2Px(2)], ...
              'g-', 'LineWidth', 3);
-        text(jogada.alvoPx(1), jogada.alvoPx(2) - 24, ...
-             sprintf('ALVO [%d|%d]', jogada.peca.ValorA, jogada.peca.ValorB), ...
+        text(movePlan.targetPx(1), movePlan.targetPx(2) - 24, ...
+             sprintf('TARGET [%d|%d]', movePlan.piece.ValueA, movePlan.piece.ValueB), ...
              'Color', 'g', 'FontWeight', 'bold', 'BackgroundColor', 'k', 'HorizontalAlignment', 'center');
     end
 
-    if isempty(extremidades)
-        titulo = 'Montagem vazia []';
+    if isempty(openEnds)
+        titleStr = sprintf('Empty board [] | Bank pieces: %d', numel(leftDominoes));
     else
-        titulo = sprintf('Extremidades livres: [%d, %d] | Peças banco: %d', ...
-                         extremidades(1), extremidades(2), numel(dominosEsq));
+        titleStr = sprintf('Open ends: [%d, %d] | Bank pieces: %d', ...
+                           openEnds(1), openEnds(2), numel(leftDominoes));
     end
-    if cfg.modoSimulacao
-        titulo = ['[SIMULAÇÃO] ' titulo];
+    if cfg.simulationMode
+        titleStr = ['[SIMULATION] ' titleStr];
     end
-    title(titulo, 'FontSize', 12);
+    title(titleStr, 'FontSize', 12);
     hold off;
     drawnow;
 end
-
