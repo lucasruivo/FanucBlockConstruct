@@ -23,6 +23,7 @@ function jogo_domino()
     cleanupObj = []; %#ok<NASGU>
     recolha = struct('usarJuntas', false, ...
                      'joints', zeros(1, 6), ...
+                     'j6Neutro', cfg.rBase, ...
                      'cart', [cfg.posRecolhaCart, cfg.wVertical, cfg.pVertical, cfg.rBase]);
 
     if ~cfg.modoSimulacao
@@ -37,13 +38,16 @@ function jogo_domino()
                   'Não foi possível ler as juntas ou posição cartesiana do Fanuc.');
         end
 
-        % Obrigatório no RobCOMM: executar primeiro um movimento em Juntas
-        Mov_Joints(robCOMM, jInit(1), jInit(2), jInit(3), jInit(4), jInit(5), jInit(6), ...
-                   0, cfg.velJuntas, 1);
-        WaitForFanucToStop(robCOMM);
+        % J6 neutro sem voltas acumuladas (dentro de [-180°, +180°]) para proteger os tubos pneumáticos
+        j6Neutro = envolverAngulo180(jInit(6));
+        jArranque = jInit;
+        jArranque(6) = j6Neutro;
 
-        % Garantir que a garra começa fora do campo de visão da câmara
-        recolha = configurarPosicaoRecolha(robCOMM, jInit, posInit, tform, cameraParams, cfg);
+        % Obrigatório no RobCOMM: executar primeiro um movimento em Juntas (já desenrola J6 se necessário)
+        moverJuntasSeguro(robCOMM, jArranque, cfg);
+
+        % Garantir que a garra sobe primeiro na vertical e estaciona fora da câmara com J6 neutro
+        recolha = configurarPosicaoRecolha(robCOMM, jArranque, posInit, tform, cameraParams, cfg);
         recolherForaCamara(robCOMM, recolha, cfg);
     else
         fprintf('[MODO SIMULAÇÃO] Execução sem ligação física ao Fanuc.\n');
@@ -183,7 +187,8 @@ function cfg = criarConfiguracao(dadosMesa)
 
     % Alturas e orientação da garra (valores de homografia_mesa.mat)
     cfg.zTopoDomino   = obterCampoOuDefault(dadosMesa, 'Z_topo_domino', 109.444);
-    cfg.zSeguro       = obterCampoOuDefault(dadosMesa, 'Z_seguranca',   169.444);
+    zSegCalib         = obterCampoOuDefault(dadosMesa, 'Z_seguranca',   169.444);
+    cfg.zSeguro       = max(zSegCalib, cfg.zTopoDomino + 90.0); % Folga vertical ampla (~200 mm) nos voos horizontais
     cfg.zPegar        = obterCampoOuDefault(dadosMesa, 'Z_agarre',       94.444);
     cfg.offsetZPousarMM = 1.5;          % Pequena folga para pousar sem esmagar na mesa
     cfg.zPousar       = cfg.zPegar + cfg.offsetZPousarMM;
@@ -194,12 +199,14 @@ function cfg = criarConfiguracao(dadosMesa)
     % Ajuste opcional caso os dedos da garra fechem a 90° face ao eixo longo da peça
     cfg.offsetAnguloGarraDeg = 0.0;
 
-    % Velocidades e temporizações (fanuctoolbox)
-    cfg.velJuntas       = 200;
-    cfg.velViagem       = 200;
-    cfg.velAproximacao  = 80;
-    cfg.tempoGarra      = 0.5;
-    cfg.posRecolhaCart  = [400.0, 0.0, max(cfg.zSeguro + 60.0, 245.0)];
+    % Velocidades, tolerâncias e temporizações (fanuctoolbox)
+    cfg.velJuntas           = 200;
+    cfg.velViagem           = 250;
+    cfg.velAproximacao      = 70;       % Subida/descida estritamente vertical controlada
+    cfg.tempoGarra          = 0.6;
+    cfg.timeoutMovimentoSeg = 120.0;    % Suporta overrides baixos (ex. 10-15% no Teach Pendant) sem timeout a meio
+    cfg.tolChegadaMM        = 4.0;      % Tolerância real (mm) confirmada por Get_Cart_Abs antes de abrir/fechar garra
+    cfg.posRecolhaCart      = [400.0, 0.0, max(cfg.zSeguro + 35.0, 245.0)];
 
     % Peça e posição iniciais da montagem (alinhamento horizontal na imagem = eixo Y do robô)
     cfg.pecaInicial          = [5, 5];
@@ -680,12 +687,12 @@ function [jogada, temPecaCompativel, existePecaNoValor] = escolherEPlanearJogada
         for idx = ordemPecas
             peca = tabelaPecas(idx, :);
             [X_pick, Y_pick] = pixelParaMesa(peca.X_px, peca.Y_px, tform);
-            [R_pick, R_place] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
+            [R_pick, R_place, usarWpRBase] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
 
             if verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, X_place, Y_place, R_place, cfg)
                 jogada = construirJogadaStruct(peca, [], X_pick, Y_pick, R_pick, ...
                                                X_place, Y_place, R_place, anguloPlace, ...
-                                               [0, 1], alvoPx, tform);
+                                               [0, 1], alvoPx, usarWpRBase, tform);
                 temPecaCompativel = true;
                 return;
             end
@@ -763,7 +770,7 @@ function [jogada, temPecaCompativel, existePecaNoValor] = escolherEPlanearJogada
             continue;
         end
 
-        [R_pick, R_place] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
+        [R_pick, R_place, usarWpRBase] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
 
         if ~verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, ...
                                       centroNovoMM(1), centroNovoMM(2), R_place, cfg)
@@ -773,14 +780,14 @@ function [jogada, temPecaCompativel, existePecaNoValor] = escolherEPlanearJogada
         alvoPx = transformPointsInverse(tform, centroNovoMM);
         jogada = construirJogadaStruct(peca, ponta.valor, X_pick, Y_pick, R_pick, ...
                                        centroNovoMM(1), centroNovoMM(2), R_place, ...
-                                       anguloPlace, dirColoc, alvoPx, tform);
+                                       anguloPlace, dirColoc, alvoPx, usarWpRBase, tform);
         temPecaCompativel = true;
         return;
     end
 end
 
 function jogada = construirJogadaStruct(peca, pontaAlvo, X_pick, Y_pick, R_pick, ...
-                                        X_place, Y_place, R_place, anguloPlace, dirColoc, alvoPx, tform)
+                                        X_place, Y_place, R_place, anguloPlace, dirColoc, alvoPx, usarWpRBase, tform)
     eixo = [cosd(anguloPlace), sind(anguloPlace)];
     c1MM = [X_place, Y_place] - 15 * eixo;
     c2MM = [X_place, Y_place] + 15 * eixo;
@@ -799,6 +806,7 @@ function jogada = construirJogadaStruct(peca, pontaAlvo, X_pick, Y_pick, R_pick,
         'anguloPlace', anguloPlace, ...
         'dirColoc', dirColoc, ...
         'alvoPx', alvoPx, ...
+        'usarWaypointRBase', usarWpRBase, ...
         'c1Px', c1Px, ...
         'c2Px', c2Px);
 end
@@ -850,25 +858,39 @@ function colide = haSobreposicao(centroNovoMM, dominosDireita, idxPontaDom, cfg)
     end
 end
 
-function [R_pick, R_place] = calcularAngulosGarra(angPickMundo, angPlaceMundo, cfg)
+function [R_pick, R_place, usarWaypointRBase] = calcularAngulosGarra(angPickMundo, angPlaceMundo, cfg)
 % Escolhe entre agarrar a 0° ou 180° (mantendo a mesma diferença angular)
-% para minimizar o desvio do punho J6 relativamente a R_base.
+% minimizando a torção REAL acumulada do punho J6 (d1 + d2) para não enrolar os tubos.
     R1_a = envolverAngulo180(cfg.rBase + angPickMundo  + cfg.offsetAnguloGarraDeg);
     R2_a = envolverAngulo180(cfg.rBase + angPlaceMundo + cfg.offsetAnguloGarraDeg);
 
     R1_b = envolverAngulo180(R1_a + 180.0);
     R2_b = envolverAngulo180(R2_a + 180.0);
 
-    custoA = max(abs(envolverAngulo180(R1_a - cfg.rBase)), abs(envolverAngulo180(R2_a - cfg.rBase)));
-    custoB = max(abs(envolverAngulo180(R1_b - cfg.rBase)), abs(envolverAngulo180(R2_b - cfg.rBase)));
+    % Em MOVL, o controlador roda pelo menor arco em cada troço:
+    %   d1 = arco de R_base até R_pick
+    %   d2 = arco de R_pick até R_place -> torção acumulada no Place = d1 + d2
+    d1_a = envolverAngulo180(R1_a - cfg.rBase);
+    d2_a = envolverAngulo180(R2_a - R1_a);
+    custoA = max(abs(d1_a), abs(d1_a + d2_a));
+
+    d1_b = envolverAngulo180(R1_b - cfg.rBase);
+    d2_b = envolverAngulo180(R2_b - R1_b);
+    custoB = max(abs(d1_b), abs(d1_b + d2_b));
 
     if custoA <= custoB
         R_pick  = R1_a;
         R_place = R2_a;
+        torcaoAcumulada = abs(d1_a + d2_a);
     else
         R_pick  = R1_b;
         R_place = R2_b;
+        torcaoAcumulada = abs(d1_b + d2_b);
     end
+
+    % Se o caminho direto entre R_pick e R_place acumular > 170° face a R_base,
+    % passar por R_base a meio do voo em Z_SEGURO para limitar a torção a <= meia volta (180°)
+    usarWaypointRBase = (torcaoAcumulada > 170.0);
 end
 
 function ok = verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, X_place, Y_place, R_place, cfg)
@@ -878,15 +900,15 @@ function ok = verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, X_place
         return;
     end
 
-    stPickSeg  = Check_Pos(robCOMM, X_pick,  Y_pick,  cfg.zSeguro, cfg.wVertical, cfg.pVertical, R_pick);
-    stPick     = Check_Pos(robCOMM, X_pick,  Y_pick,  cfg.zPegar,  cfg.wVertical, cfg.pVertical, R_pick);
-    stPlaceSeg = Check_Pos(robCOMM, X_place, Y_place, cfg.zSeguro, cfg.wVertical, cfg.pVertical, R_place);
-    stPlace    = Check_Pos(robCOMM, X_place, Y_place, cfg.zPousar, cfg.wVertical, cfg.pVertical, R_place);
+    stPickSeg  = strtrim(Check_Pos(robCOMM, X_pick,  Y_pick,  cfg.zSeguro, cfg.wVertical, cfg.pVertical, R_pick));
+    stPick     = strtrim(Check_Pos(robCOMM, X_pick,  Y_pick,  cfg.zPegar,  cfg.wVertical, cfg.pVertical, R_pick));
+    stPlaceSeg = strtrim(Check_Pos(robCOMM, X_place, Y_place, cfg.zSeguro, cfg.wVertical, cfg.pVertical, R_place));
+    stPlace    = strtrim(Check_Pos(robCOMM, X_place, Y_place, cfg.zPousar, cfg.wVertical, cfg.pVertical, R_place));
 
-    ok = ~contains(stPickSeg,  'NOK', 'IgnoreCase', true) && ...
-         ~contains(stPick,     'NOK', 'IgnoreCase', true) && ...
-         ~contains(stPlaceSeg, 'NOK', 'IgnoreCase', true) && ...
-         ~contains(stPlace,    'NOK', 'IgnoreCase', true);
+    ok = ~isempty(stPickSeg)  && ~contains(stPickSeg,  'NOK', 'IgnoreCase', true) && ...
+         ~isempty(stPick)     && ~contains(stPick,     'NOK', 'IgnoreCase', true) && ...
+         ~isempty(stPlaceSeg) && ~contains(stPlaceSeg, 'NOK', 'IgnoreCase', true) && ...
+         ~isempty(stPlace)    && ~contains(stPlace,    'NOK', 'IgnoreCase', true);
 end
 
 %% ==================== CONVERSÃO HOMOGRAFIA E UTILITÁRIOS ====================
@@ -914,9 +936,19 @@ end
 %% ==================== EXECUÇÃO FANUC (FANUCTOOLBOX) ====================
 
 function recolha = configurarPosicaoRecolha(robCOMM, jInit, posInit, tform, cameraParams, cfg)
-% Verifica se a posição inicial do robô está fora do campo de visão da câmara.
-    recolha = struct('usarJuntas', false, 'joints', jInit, ...
+% Configura uma posição de recolha segura em Z alto, fora do campo de visão da câmara,
+% guardando o ângulo neutro J6 para desenrolar os tubos pneumáticos após cada jogada.
+    j6Neutro = envolverAngulo180(jInit(6));
+    recolha = struct('usarJuntas', false, ...
+                     'joints', jInit, ...
+                     'j6Neutro', j6Neutro, ...
                      'cart', [cfg.posRecolhaCart, cfg.wVertical, cfg.pVertical, cfg.rBase]);
+
+    % Se a garra começou abaixo de Z_SEGURO, subir primeiro na vertical antes de qualquer deslocação
+    if posInit(1, 3) < cfg.zSeguro - 2.0
+        moverCartAbs(robCOMM, posInit(1, 1), posInit(1, 2), cfg.zSeguro, ...
+                     posInit(2, 1), posInit(2, 2), posInit(2, 3), cfg.velAproximacao, cfg);
+    end
 
     imgSize = cameraParams.ImageSize; % [altura, largura]
     altCalib  = imgSize(1);
@@ -927,65 +959,162 @@ function recolha = configurarPosicaoRecolha(robCOMM, jInit, posInit, tform, came
     dentroFOV = posPx(1) >= -margem && posPx(1) <= (largCalib + margem) && ...
                 posPx(2) >= -margem && posPx(2) <= (altCalib  + margem);
 
-    if ~dentroFOV
+    if ~dentroFOV && posInit(1, 3) >= cfg.zSeguro - 2.0
         recolha.usarJuntas = true;
         recolha.joints = jInit;
+        recolha.joints(6) = j6Neutro;
+        recolha.cart = [posInit(1, 1), posInit(1, 2), max(posInit(1, 3), cfg.zSeguro), ...
+                        cfg.wVertical, cfg.pVertical, cfg.rBase];
     else
-        % Garantir posição cartesiana de recolha alcançável fora da área da câmara
-        st = Check_Pos(robCOMM, recolha.cart(1), recolha.cart(2), recolha.cart(3), ...
-                       recolha.cart(4), recolha.cart(5), recolha.cart(6));
-        if contains(st, 'NOK', 'IgnoreCase', true)
+        st = strtrim(Check_Pos(robCOMM, recolha.cart(1), recolha.cart(2), recolha.cart(3), ...
+                               recolha.cart(4), recolha.cart(5), recolha.cart(6)));
+        if isempty(st) || contains(st, 'NOK', 'IgnoreCase', true)
             recolha.cart(1) = posInit(1, 1);
             recolha.cart(2) = posInit(1, 2);
-            recolha.cart(3) = max(posInit(1, 3), cfg.zSeguro + 60.0);
+            recolha.cart(3) = max(posInit(1, 3), cfg.zSeguro + 35.0);
         end
     end
 end
 
 function executarPickAndPlaceFanuc(robCOMM, jogada, recolha, cfg)
-% Sequência completa de Pick (Lado Esquerdo) -> Place (Lado Direito) -> Recolha.
+% Trajetória em portal (U invertido):
+%   - Sobe sempre na vertical para Z_SEGURO antes de viajar em X/Y;
+%   - Posiciona-se verticalmente por cima do alvo e só depois desce na vertical;
+%   - Confirma chegada física (Get_Cart_Abs) antes de fechar/abrir a garra;
+%   - Desenrola J6 de volta a j6Neutro logo após largar e subir a Z_SEGURO.
     W = cfg.wVertical;
     P = cfg.pVertical;
 
-    % --- 1. PICK (Lado Esquerdo) ---
+    % Garantir que o braço está a Z_SEGURO antes de iniciar deslocação horizontal
+    elevarVerticalSeNecessario(robCOMM, cfg);
+
+    % --- 1. PICK (Lado Esquerdo: aproximação alta -> descida vertical -> fecho -> subida vertical) ---
     Gripper_Open(robCOMM, 1);
     pause(cfg.tempoGarra);
 
-    moverCartAbs(robCOMM, jogada.X_pick, jogada.Y_pick, cfg.zSeguro, W, P, jogada.R_pick, cfg.velViagem);
-    moverCartAbs(robCOMM, jogada.X_pick, jogada.Y_pick, cfg.zPegar,  W, P, jogada.R_pick, cfg.velAproximacao);
+    % 1.1 Ir a Z_SEGURO diretamente por cima da peça a agarrar
+    moverCartAbs(robCOMM, jogada.X_pick, jogada.Y_pick, cfg.zSeguro, W, P, jogada.R_pick, cfg.velViagem, cfg);
 
+    % 1.2 Descer ESTRITAMENTE na vertical até Z_PEGAR e aguardar estabilização física
+    moverCartAbs(robCOMM, jogada.X_pick, jogada.Y_pick, cfg.zPegar,  W, P, jogada.R_pick, cfg.velAproximacao, cfg);
+    pause(0.2);
+
+    % 1.3 Fechar garra apenas com a peça já entre os dedos
     Gripper_Close(robCOMM, 1);
     pause(cfg.tempoGarra);
 
-    moverCartAbs(robCOMM, jogada.X_pick, jogada.Y_pick, cfg.zSeguro, W, P, jogada.R_pick, cfg.velAproximacao);
+    % 1.4 Subir ESTRITAMENTE na vertical até Z_SEGURO antes de mover para a direita
+    moverCartAbs(robCOMM, jogada.X_pick, jogada.Y_pick, cfg.zSeguro, W, P, jogada.R_pick, cfg.velAproximacao, cfg);
 
-    % --- 2. PLACE (Lado Direito) ---
-    moverCartAbs(robCOMM, jogada.X_place, jogada.Y_place, cfg.zSeguro, W, P, jogada.R_place, cfg.velViagem);
-    moverCartAbs(robCOMM, jogada.X_place, jogada.Y_place, cfg.zPousar, W, P, jogada.R_place, cfg.velAproximacao);
+    % --- 2. PLACE (Lado Direito: voo alto horizontal -> descida vertical -> abertura -> subida vertical) ---
+    if jogada.usarWaypointRBase
+        xMid = 0.5 * (jogada.X_pick + jogada.X_place);
+        yMid = 0.5 * (jogada.Y_pick + jogada.Y_place);
+        moverCartAbs(robCOMM, xMid, yMid, cfg.zSeguro, W, P, cfg.rBase, cfg.velViagem, cfg);
+    end
 
+    % 2.1 Posicionar-se em Z_SEGURO exatamente na vertical do ponto de encaixe
+    moverCartAbs(robCOMM, jogada.X_place, jogada.Y_place, cfg.zSeguro, W, P, jogada.R_place, cfg.velViagem, cfg);
+
+    % 2.2 Descer ESTRITAMENTE na vertical até à mesa (Z_POUSAR)
+    moverCartAbs(robCOMM, jogada.X_place, jogada.Y_place, cfg.zPousar, W, P, jogada.R_place, cfg.velAproximacao, cfg);
+    pause(0.2);
+
+    % 2.3 Largar peça
     Gripper_Open(robCOMM, 1);
     pause(cfg.tempoGarra);
 
-    moverCartAbs(robCOMM, jogada.X_place, jogada.Y_place, cfg.zSeguro, W, P, jogada.R_place, cfg.velAproximacao);
+    % 2.4 Subir ESTRITAMENTE na vertical até Z_SEGURO antes de rodar punho ou recolher
+    moverCartAbs(robCOMM, jogada.X_place, jogada.Y_place, cfg.zSeguro, W, P, jogada.R_place, cfg.velAproximacao, cfg);
 
-    % --- 3. RECOLHA FORA DO CAMPO DE VISÃO DA CÂMARA ---
+    % --- 3. DESENROLAR TUBOS DO PUNHO J6 E RECOLHER FORA DA CÂMARA ---
+    desenrolarPunhoJ6(robCOMM, recolha.j6Neutro, cfg);
     recolherForaCamara(robCOMM, recolha, cfg);
 end
 
-function moverCartAbs(robCOMM, x, y, z, w, p, r, vel)
-% Executa Mov_Cart_Abs com a assinatura exata de 16 argumentos da fanuctoolbox.
+function elevarVerticalSeNecessario(robCOMM, cfg)
+% Se a garra estiver abaixo de Z_SEGURO, sobe primeiro na vertical mantendo X, Y, W, P, R.
+    posAtual = Get_Cart_Abs(robCOMM);
+    if ~isempty(posAtual) && size(posAtual, 1) >= 2 && posAtual(1, 3) < (cfg.zSeguro - 2.0)
+        moverCartAbs(robCOMM, posAtual(1, 1), posAtual(1, 2), cfg.zSeguro, ...
+                     posAtual(2, 1), posAtual(2, 2), posAtual(2, 3), cfg.velAproximacao, cfg);
+    end
+end
+
+function desenrolarPunhoJ6(robCOMM, j6Neutro, cfg)
+% Roda apenas a junta J6 no ar (em Z_SEGURO) de volta ao ângulo inicial sem torção dos tubos.
+    jAtual = Get_Joints(robCOMM);
+    if isempty(jAtual) || numel(jAtual) ~= 6
+        return;
+    end
+    if abs(jAtual(6) - j6Neutro) > 2.0
+        fprintf('       [PUNHO J6] A compensar rotação dos tubos: %.1f° -> %.1f°\n', jAtual(6), j6Neutro);
+        jAlvo = jAtual;
+        jAlvo(6) = j6Neutro;
+        moverJuntasSeguro(robCOMM, jAlvo, cfg);
+    end
+end
+
+function moverCartAbs(robCOMM, x, y, z, w, p, r, vel, cfg)
+% Limpa bytes antigos, executa Mov_Cart_Abs (16 argumentos), aguarda fim completo
+% sem timeout curto e confirma chegada física às coordenadas [x, y, z].
+    limparBufferTCP(robCOMM);
     Mov_Cart_Abs(robCOMM, x, y, z, w, p, r, 0, 1, 1, 0, 0, 0, 1, vel, 1);
-    WaitForFanucToStop(robCOMM);
+    ok = WaitForFanucToStop(robCOMM, cfg.timeoutMovimentoSeg);
+    if ~ok
+        error('jogo_domino:FalhaMovimentoCart', ...
+              'Movimento cartesiano para (%.1f, %.1f, %.1f) não concluiu com sucesso.', x, y, z);
+    end
+    confirmarPosicaoCartesiana(robCOMM, [x, y, z], cfg.tolChegadaMM);
+end
+
+function moverJuntasSeguro(robCOMM, j, cfg)
+% Limpa bytes antigos, executa Mov_Joints (10 argumentos) e aguarda conclusão real.
+    limparBufferTCP(robCOMM);
+    Mov_Joints(robCOMM, j(1), j(2), j(3), j(4), j(5), j(6), 0, cfg.velJuntas, 1);
+    ok = WaitForFanucToStop(robCOMM, cfg.timeoutMovimentoSeg);
+    if ~ok
+        error('jogo_domino:FalhaMovimentoJuntas', ...
+              'Movimento em juntas não concluiu com sucesso.');
+    end
+end
+
+function confirmarPosicaoCartesiana(robCOMM, alvoXYZ, tolMM)
+% Confirma via Get_Cart_Abs que o robô atingiu fisicamente o ponto [X, Y, Z] e estabilizou.
+    t0 = tic;
+    posAnt = [];
+    while toc(t0) < 5.0
+        pos = Get_Cart_Abs(robCOMM);
+        if ~isempty(pos) && size(pos, 1) >= 1
+            xyz = pos(1, 1:3);
+            erro = norm(xyz - alvoXYZ);
+            parado = ~isempty(posAnt) && (norm(xyz - posAnt) < 0.8);
+            if erro <= tolMM && (parado || erro <= 1.5)
+                return;
+            end
+            posAnt = xyz;
+        end
+        pause(0.12);
+    end
+end
+
+function limparBufferTCP(robCOMM)
+    if isstruct(robCOMM) && isfield(robCOMM, 'handle') && ...
+       ~isempty(robCOMM.handle) && isvalid(robCOMM.handle) && ...
+       robCOMM.handle.NumBytesAvailable > 0
+        read(robCOMM.handle, robCOMM.handle.NumBytesAvailable);
+    end
 end
 
 function recolherForaCamara(robCOMM, recolha, cfg)
+% Recolhe sempre a altitude elevada (>= Z_SEGURO) para fora da câmara e garante J6 = j6Neutro.
+    elevarVerticalSeNecessario(robCOMM, cfg);
+    c = recolha.cart;
+    moverCartAbs(robCOMM, c(1), c(2), c(3), c(4), c(5), c(6), cfg.velViagem, cfg);
     if recolha.usarJuntas
-        j = recolha.joints;
-        Mov_Joints(robCOMM, j(1), j(2), j(3), j(4), j(5), j(6), 0, cfg.velJuntas, 1);
-        WaitForFanucToStop(robCOMM);
+        moverJuntasSeguro(robCOMM, recolha.joints, cfg);
     else
-        c = recolha.cart;
-        moverCartAbs(robCOMM, c(1), c(2), c(3), c(4), c(5), c(6), cfg.velViagem);
+        desenrolarPunhoJ6(robCOMM, recolha.j6Neutro, cfg);
     end
 end
 
