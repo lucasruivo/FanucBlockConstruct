@@ -56,9 +56,10 @@ function jogo_domino()
     fprintf('  Lado Direito:  Zona da montagem                     \n');
     fprintf('======================================================\n\n');
 
-    hFig = figure('Name', 'Jogo de Dominó - Visão Fanuc', 'NumberTitle', 'off');
+    hFig = [];
 
     while true
+        commandwindow;
         cmd = input('Faz a tua jogada e pressiona [ENTER] para a vez do robô (ou "q" para terminar): ', 's');
         if strcmpi(strtrim(cmd), 'q')
             fprintf('Jogo terminado pelo utilizador.\n');
@@ -93,8 +94,8 @@ function jogo_domino()
         end
 
         if isempty(pecasDisponiveis)
-            atualizarVisualizacao(hFig, img, meioX, dominosEsquerda, dominosDireita, ...
-                                  extremidades, [], cfg);
+            hFig = atualizarVisualizacao(hFig, img, meioX, dominosEsquerda, dominosDireita, ...
+                                         extremidades, [], cfg);
             fprintf('[AVISO] Sem peças disponíveis do lado esquerdo. Faz uma ação ou prime "q" para sair.\n\n');
             continue;
         end
@@ -104,8 +105,8 @@ function jogo_domino()
             pecasDisponiveis, extremidades, pontasInfo, dominosDireita, ...
             [altImg, largImg], meioX, tform, robCOMM, cfg);
 
-        atualizarVisualizacao(hFig, img, meioX, dominosEsquerda, dominosDireita, ...
-                              extremidades, jogada, cfg);
+        hFig = atualizarVisualizacao(hFig, img, meioX, dominosEsquerda, dominosDireita, ...
+                                     extremidades, jogada, cfg);
 
         if ~temPecaCompativel
             if ~existePecaNoValor
@@ -239,7 +240,11 @@ function img = capturarImagemCalibrada(cameraParams, cfg)
         imgRaw = getsnapshot(vid);
         delete(vid);
     else
-        cam = webcam(cfg.camIndex);
+        cams = webcamlist;
+        idxUSB = find(~contains(cams, 'FaceTime', 'IgnoreCase', true), 1);
+        nomeCam = cams{idxUSB};
+        cam = webcam(nomeCam);
+        pause(0.5);
         % Descartar primeiros frames para estabilizar exposição automática se ativa
         for k = 1:3
             imgRaw = snapshot(cam); %#ok<NASGU>
@@ -998,9 +1003,9 @@ end
 
 %% ==================== VISUALIZAÇÃO DE DEPURAÇÃO ====================
 
-function atualizarVisualizacao(hFig, img, meioX, dominosEsq, dominosDir, extremidades, jogada, cfg)
-    if ~ishandle(hFig)
-        return;
+function hFig = atualizarVisualizacao(hFig, img, meioX, dominosEsq, dominosDir, extremidades, jogada, cfg)
+    if isempty(hFig) || ~ishandle(hFig)
+        hFig = figure('Name', 'Jogo de Dominó - Visão Fanuc', 'NumberTitle', 'off');
     end
     figure(hFig);
     imshow(img);
