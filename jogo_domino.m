@@ -122,8 +122,8 @@ function jogo_domino()
         fprintf('       Pick  (Esq): Px=(%.1f, %.1f) -> Mesa=(%.1f, %.1f) mm | Ang=%.1f° | R=%.1f°\n', ...
                 jogada.peca.X_px, jogada.peca.Y_px, jogada.X_pick, jogada.Y_pick, jogada.peca.Angulo, jogada.R_pick);
         if isempty(extremidades)
-            fprintf('       Place (Dir): Primeira peça no centro da montagem -> Mesa=(%.1f, %.1f) mm | Ang=%.1f° | R=%.1f°\n', ...
-                    jogada.X_place, jogada.Y_place, jogada.anguloPlace, jogada.R_place);
+            fprintf('       Place (Dir): Primeira peça [%d|%d] no ponto inicial -> Mesa=(%.3f, %.3f) mm | Ang=%.1f° | R=%.1f°\n', ...
+                    jogada.peca.ValorA, jogada.peca.ValorB, jogada.X_place, jogada.Y_place, jogada.anguloPlace, jogada.R_place);
         else
             fprintf('       Place (Dir): Encaixe na ponta %d -> Mesa=(%.1f, %.1f) mm | Ang=%.1f° | R=%.1f°\n', ...
                     jogada.pontaAlvo, jogada.X_place, jogada.Y_place, jogada.anguloPlace, jogada.R_place);
@@ -200,6 +200,11 @@ function cfg = criarConfiguracao(dadosMesa)
     cfg.tempoGarra      = 0.5;
     cfg.posRecolhaCart  = [400.0, 0.0, max(cfg.zSeguro + 60.0, 245.0)];
 
+    % Peça e posição iniciais da montagem (alinhamento horizontal na imagem = eixo Y do robô)
+    cfg.pecaInicial          = [5, 5];
+    cfg.posInicialMontagemMM = [776.395, 226.375]; % [X, Y] em mm (Z usa cfg.zPousar calibrado)
+    cfg.anguloMontagemDeg    = 90.0;               % 90° = segundo o eixo Y (horizontal na imagem)
+
     % Parâmetros geométricos dos dominós e visão (codigo_view.m)
     cfg.compDominoMM     = 60.0;
     cfg.largDominoMM     = 30.0;
@@ -212,7 +217,7 @@ function cfg = criarConfiguracao(dadosMesa)
     cfg.areaMinBlobPx    = 400;
     cfg.folgaEncaixeMM   = 4.0;         % Folga física/visual entre peças na montagem
     cfg.limiarLigacaoMM  = 52.0;        % Distância máxima entre meias-peças encostadas
-    cfg.margemBordaPx    = 55;          % Margem de segurança dentro da metade direita
+    cfg.margemBordaPx    = 15;          % Margem de segurança dentro da metade direita
     cfg.mostrarDebugVisao = false;
 end
 
@@ -457,10 +462,10 @@ end
 %% ==================== RECONSTRUÇÃO DA MONTAGEM (LADO DIREITO) ====================
 
 function [extremidades, pontasInfo, dominosDireita] = detetarExtremidadesDireita(imgDireita, offsetX, tform, cfg)
-% Analisa a montagem atual no lado direito e devolve:
+% Analisa a montagem horizontal no lado direito e devolve:
 %   - extremidades: [ponta1, ponta2] ou [] se não houver peças
 %   - pontasInfo:   struct array (2 elementos) com valor, centro_meia_mm,
-%                   dir_saida_mm, centro_meia_px e flag isDuplaTransversal.
+%                   dir_saida_mm e centro_meia_px.
     dominosDireita = detetarDominosZona(imgDireita, offsetX, tform, cfg);
     n = numel(dominosDireita);
 
@@ -474,8 +479,8 @@ function [extremidades, pontasInfo, dominosDireita] = detetarExtremidadesDireita
         d = dominosDireita(1);
         u12 = normalizarVetor(d.centro2_mm - d.centro1_mm);
         pontasInfo = [ ...
-            criarPontaStruct(1, d.num1, d.centro1_mm, -u12, d.centro1_px, false), ...
-            criarPontaStruct(1, d.num2, d.centro2_mm,  u12, d.centro2_px, false) ...
+            criarPontaStruct(1, d.num1, d.centro1_mm, -u12, d.centro1_px), ...
+            criarPontaStruct(1, d.num2, d.centro2_mm,  u12, d.centro2_px) ...
         ];
         extremidades = [d.num1, d.num2];
         return;
@@ -520,8 +525,6 @@ function [extremidades, pontasInfo, dominosDireita] = detetarExtremidadesDireita
     compId = 1:n;
     metadeUsada = false(n, 2);
     grau = zeros(n, 1);
-    vizinhoDe = zeros(n, 1);
-    vizinhoMetade = zeros(n, 1);
     metadeLigada = zeros(n, 1);
 
     for k = 1:numel(arestas)
@@ -546,12 +549,7 @@ function [extremidades, pontasInfo, dominosDireita] = detetarExtremidadesDireita
         grau(e.i) = grau(e.i) + 1;
         grau(e.j) = grau(e.j) + 1;
 
-        vizinhoDe(e.i) = e.j;
-        vizinhoMetade(e.i) = e.b;
         metadeLigada(e.i) = e.a;
-
-        vizinhoDe(e.j) = e.i;
-        vizinhoMetade(e.j) = e.a;
         metadeLigada(e.j) = e.b;
     end
 
@@ -572,8 +570,8 @@ function [extremidades, pontasInfo, dominosDireita] = detetarExtremidadesDireita
         d = dominosDireita(membros(1));
         u12 = normalizarVetor(d.centro2_mm - d.centro1_mm);
         pontasInfo = [ ...
-            criarPontaStruct(membros(1), d.num1, d.centro1_mm, -u12, d.centro1_px, false), ...
-            criarPontaStruct(membros(1), d.num2, d.centro2_mm,  u12, d.centro2_px, false) ...
+            criarPontaStruct(membros(1), d.num1, d.centro1_mm, -u12, d.centro1_px), ...
+            criarPontaStruct(membros(1), d.num2, d.centro2_mm,  u12, d.centro2_px) ...
         ];
         extremidades = [d.num1, d.num2];
         return;
@@ -595,7 +593,7 @@ function [extremidades, pontasInfo, dominosDireita] = detetarExtremidadesDireita
         end
     end
 
-    pontasInfo = repmat(criarPontaStruct(0, 0, [0, 0], [1, 0], [0, 0], false), 1, 2);
+    pontasInfo = repmat(criarPontaStruct(0, 0, [0, 0], [0, 1], [0, 0]), 1, 2);
     for p = 1:2
         idxDom = nosExtremos(p);
         d = dominosDireita(idxDom);
@@ -608,39 +606,20 @@ function [extremidades, pontasInfo, dominosDireita] = detetarExtremidadesDireita
         [valFree, cFreeMM, cFreePx] = obterMetadeDomino(d, aFree);
         [~, cUsedMM, ~] = obterMetadeDomino(d, aUsed);
 
-        % Verificar se a ponta é uma dupla colocada transversalmente (em T)
-        isDuplaTrans = false;
-        idxViz = vizinhoDe(idxDom);
-        if idxViz > 0 && d.num1 == d.num2
-            dViz = dominosDireita(idxViz);
-            uDom = normalizarVetor(d.centro2_mm - d.centro1_mm);
-            uViz = normalizarVetor(dViz.centro2_mm - dViz.centro1_mm);
-            [~, vizHalfMM, ~] = obterMetadeDomino(dViz, vizinhoMetade(idxDom));
-            difDist = abs(norm(d.centro1_mm - vizHalfMM) - norm(d.centro2_mm - vizHalfMM));
-            if abs(dot(uDom, uViz)) < 0.4 && difDist < 8.0
-                isDuplaTrans = true;
-                dirSaida = normalizarVetor(d.centro_mm - vizHalfMM);
-                pontasInfo(p) = criarPontaStruct(idxDom, valFree, d.centro_mm, dirSaida, d.centro_px, true);
-            end
-        end
-
-        if ~isDuplaTrans
-            dirSaida = normalizarVetor(cFreeMM - cUsedMM);
-            pontasInfo(p) = criarPontaStruct(idxDom, valFree, cFreeMM, dirSaida, cFreePx, false);
-        end
+        dirSaida = normalizarVetor(cFreeMM - cUsedMM);
+        pontasInfo(p) = criarPontaStruct(idxDom, valFree, cFreeMM, dirSaida, cFreePx);
     end
 
     extremidades = [pontasInfo(1).valor, pontasInfo(2).valor];
 end
 
-function ponta = criarPontaStruct(domIdx, valor, centroMeiaMM, dirSaidaMM, centroMeiaPx, isDuplaTrans)
+function ponta = criarPontaStruct(domIdx, valor, centroMeiaMM, dirSaidaMM, centroMeiaPx)
     ponta = struct( ...
         'domIdx', domIdx, ...
         'valor', valor, ...
         'centro_meia_mm', centroMeiaMM, ...
         'dir_saida_mm', dirSaidaMM, ...
-        'centro_meia_px', centroMeiaPx, ...
-        'isDuplaTransversal', isDuplaTrans);
+        'centro_meia_px', centroMeiaPx);
 end
 
 function [val, cMM, cPx] = obterMetadeDomino(d, metadeIdx)
@@ -659,52 +638,57 @@ end
 
 function [jogada, temPecaCompativel, existePecaNoValor] = escolherEPlanearJogada( ...
     tabelaPecas, extremidades, pontasInfo, dominosDireita, tamImg, meioX, tform, robCOMM, cfg)
-% Escolhe a jogada do robô:
-%   - Tabuleiro vazio []: escolhe peça aleatória (randi) e coloca no centro do lado direito.
-%   - Tabuleiro não vazio: filtra peças compatíveis com ponta1 ou ponta2,
-%     escolhe aleatoriamente entre as válidas e calcula pose (X, Y, R) de encaixe.
+% Escolhe a jogada do robô sempre em linha reta horizontal (segundo o eixo Y):
+%   - Tabuleiro vazio []: escolhe a peça inicial [5|5] (ou aleatória se [5|5] não estiver
+%     no banco) e coloca-a em cfg.posInicialMontagemMM = [776.395, 226.375] a 90° (eixo Y).
+%   - Tabuleiro não vazio: filtra peças compatíveis com ponta1 ou ponta2, escolhe
+%     aleatoriamente entre as válidas e encaixa sempre em linha reta segundo o eixo Y.
 
     jogada = [];
     temPecaCompativel = false;
     existePecaNoValor = false;
 
-    altImg  = tamImg(1);
-    largImg = tamImg(2);
-    centroDirPx = [meioX + (largImg - meioX) / 2, altImg / 2];
-    [centroDirX, centroDirY] = pixelParaMesa(centroDirPx(1), centroDirPx(2), tform);
-    centroDirMM = [centroDirX, centroDirY];
-
-    %% Caso 1: Montagem vazia -> escolher peça aleatória e colocar no lado direito
+    %% Caso 1: Montagem vazia -> procurar [5|5] e colocar em (776.395, 226.375) na horizontal (eixo Y)
     if isempty(extremidades)
         existePecaNoValor = true;
-        ordemPecas = randperm(height(tabelaPecas));
-        vFracs = [0.50, 0.42, 0.58, 0.35, 0.65];
+        v1 = cfg.pecaInicial(1);
+        v2 = cfg.pecaInicial(2);
+
+        idxInicial = find((tabelaPecas.ValorA == v1 & tabelaPecas.ValorB == v2) | ...
+                          (tabelaPecas.ValorA == v2 & tabelaPecas.ValorB == v1));
+
+        todasAleatorias = randperm(height(tabelaPecas));
+        if ~isempty(idxInicial)
+            idxInicial = idxInicial(randperm(numel(idxInicial)));
+            restantes = setdiff(todasAleatorias, idxInicial, 'stable');
+            ordemPecas = [idxInicial(:)', restantes(:)'];
+        else
+            fprintf('[AVISO] Peça inicial [%d|%d] não detetada no lado esquerdo; a escolher outra peça disponível.\n', v1, v2);
+            ordemPecas = todasAleatorias;
+        end
+
+        X_place = cfg.posInicialMontagemMM(1);
+        Y_place = cfg.posInicialMontagemMM(2);
+        anguloPlace = cfg.anguloMontagemDeg; % 90° = segundo o eixo Y (horizontal na imagem)
+        alvoPx = transformPointsInverse(tform, [X_place, Y_place]);
 
         for idx = ordemPecas
             peca = tabelaPecas(idx, :);
             [X_pick, Y_pick] = pixelParaMesa(peca.X_px, peca.Y_px, tform);
+            [R_pick, R_place] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
 
-            for vf = vFracs
-                alvoPx = [centroDirPx(1), vf * altImg];
-                [X_place, Y_place] = pixelParaMesa(alvoPx(1), alvoPx(2), tform);
-                anguloPlace = 0.0; % Alinhado com o eixo X do robô
-
-                [R_pick, R_place] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
-
-                if posicaoDentroZonaDireita([X_place, Y_place], anguloPlace, tamImg, meioX, tform, cfg) && ...
-                   verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, X_place, Y_place, R_place, cfg)
-                    jogada = construirJogadaStruct(peca, [], X_pick, Y_pick, R_pick, ...
-                                                   X_place, Y_place, R_place, anguloPlace, ...
-                                                   [1, 0], alvoPx, tform);
-                    temPecaCompativel = true;
-                    return;
-                end
+            if verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, X_place, Y_place, R_place, cfg)
+                jogada = construirJogadaStruct(peca, [], X_pick, Y_pick, R_pick, ...
+                                               X_place, Y_place, R_place, anguloPlace, ...
+                                               [0, 1], alvoPx, tform);
+                temPecaCompativel = true;
+                return;
             end
         end
         return;
     end
 
-    %% Caso 2: Já existem peças -> filtrar peças compatíveis com ponta1 ou ponta2
+    %% Caso 2: Já existem peças -> filtrar peças compatíveis com ponta1 ou ponta2 (sempre em linha reta no eixo Y)
     p1 = extremidades(1);
     p2 = extremidades(2);
 
@@ -734,7 +718,7 @@ function [jogada, temPecaCompativel, existePecaNoValor] = escolherEPlanearJogada
         return;
     end
 
-    % Garantir seleção aleatória uniforme (equivalente a randi) com fallback se uma ponta estiver sem espaço
+    % Seleção aleatória uniforme (equivalente a randi) com fallback para a outra ponta se necessário
     ordemPares = randperm(size(pares, 1));
 
     for m = ordemPares
@@ -745,58 +729,48 @@ function [jogada, temPecaCompativel, existePecaNoValor] = escolherEPlanearJogada
 
         [X_pick, Y_pick] = pixelParaMesa(peca.X_px, peca.Y_px, tform);
 
-        % 3 direções candidatas de encaixe: em linha, curva 90° p/ o centro, curva 90° oposta
-        dirBase = normalizarVetor(ponta.dir_saida_mm);
-        perp1 = [-dirBase(2), dirBase(1)];
-        perp2 = -perp1;
-
-        pontoCurva1 = ponta.centro_meia_mm + 45 * perp1;
-        pontoCurva2 = ponta.centro_meia_mm + 45 * perp2;
-        if norm(pontoCurva1 - centroDirMM) <= norm(pontoCurva2 - centroDirMM)
-            dirsCandidatas = [dirBase; perp1; perp2];
-        else
-            dirsCandidatas = [dirBase; perp2; perp1];
+        % Encaixe estritamente em linha reta horizontal (segundo o eixo Y do robô: +Y ou -Y)
+        sinalY = 1.0;
+        if ponta.dir_saida_mm(2) < 0
+            sinalY = -1.0;
         end
+        dirColoc = [0.0, sinalY];
 
-        % Centro da metade que vai encostar à ponta livre (com folga de 4 mm)
+        % Centro da nova peça alinhado horizontalmente com a ponta livre (com folga de 4 mm)
         centroMeiaEncaixeMM = ponta.centro_meia_mm + ...
-                              (cfg.largDominoMM + cfg.folgaEncaixeMM) * dirBase;
+                              (cfg.largDominoMM + cfg.folgaEncaixeMM) * dirColoc;
+        centroNovoMM = centroMeiaEncaixeMM + (cfg.compDominoMM / 4) * dirColoc;
 
-        for dIdx = 1:size(dirsCandidatas, 1)
-            dirColoc = dirsCandidatas(dIdx, :);
-            centroNovoMM = centroMeiaEncaixeMM + (cfg.compDominoMM / 4) * dirColoc;
-
-            % Orientar o dominó para o lado certo (ValorA ou ValorB encostado à ponta)
-            if peca.ValorA == ponta.valor && peca.ValorB ~= ponta.valor
-                anguloPlace = atan2d(dirColoc(2), dirColoc(1));
-            elseif peca.ValorB == ponta.valor && peca.ValorA ~= ponta.valor
-                anguloPlace = atan2d(-dirColoc(2), -dirColoc(1));
-            else
-                % Dupla compatível: ambos os lados têm o mesmo valor
-                anguloPlace = atan2d(dirColoc(2), dirColoc(1));
-            end
-
-            if ~posicaoDentroZonaDireita(centroNovoMM, anguloPlace, tamImg, meioX, tform, cfg)
-                continue;
-            end
-            if haSobreposicao(centroNovoMM, dominosDireita, ponta.domIdx, cfg)
-                continue;
-            end
-
-            [R_pick, R_place] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
-
-            if ~verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, ...
-                                          centroNovoMM(1), centroNovoMM(2), R_place, cfg)
-                continue;
-            end
-
-            alvoPx = transformPointsInverse(tform, centroNovoMM);
-            jogada = construirJogadaStruct(peca, ponta.valor, X_pick, Y_pick, R_pick, ...
-                                           centroNovoMM(1), centroNovoMM(2), R_place, ...
-                                           anguloPlace, dirColoc, alvoPx, tform);
-            temPecaCompativel = true;
-            return;
+        % Orientar o dominó a +90° ou -90° para o lado certo encostar à ponta
+        if peca.ValorA == ponta.valor && peca.ValorB ~= ponta.valor
+            anguloPlace = atan2d(dirColoc(2), dirColoc(1));
+        elseif peca.ValorB == ponta.valor && peca.ValorA ~= ponta.valor
+            anguloPlace = atan2d(-dirColoc(2), -dirColoc(1));
+        else
+            % Dupla compatível (ex: [4|4]): também colocada na horizontal em linha reta
+            anguloPlace = atan2d(dirColoc(2), dirColoc(1));
         end
+
+        if ~posicaoDentroZonaDireita(centroNovoMM, anguloPlace, tamImg, meioX, tform, cfg)
+            continue;
+        end
+        if haSobreposicao(centroNovoMM, dominosDireita, ponta.domIdx, cfg)
+            continue;
+        end
+
+        [R_pick, R_place] = calcularAngulosGarra(peca.Angulo, anguloPlace, cfg);
+
+        if ~verificarAlcancePickPlace(robCOMM, X_pick, Y_pick, R_pick, ...
+                                      centroNovoMM(1), centroNovoMM(2), R_place, cfg)
+            continue;
+        end
+
+        alvoPx = transformPointsInverse(tform, centroNovoMM);
+        jogada = construirJogadaStruct(peca, ponta.valor, X_pick, Y_pick, R_pick, ...
+                                       centroNovoMM(1), centroNovoMM(2), R_place, ...
+                                       anguloPlace, dirColoc, alvoPx, tform);
+        temPecaCompativel = true;
+        return;
     end
 end
 
